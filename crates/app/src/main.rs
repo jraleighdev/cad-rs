@@ -17,6 +17,20 @@ fn main() -> eframe::Result {
 struct ViewApp {
     camera: Camera,
     viewport: viewport::Viewport,
+    scene_loaded: bool,
+}
+
+impl ViewApp {
+    fn load_scene(&mut self) {
+        let Ok(shape) = kernel::make_box(50.0, 50.0, 25.0) else {
+            return;
+        };
+        let Ok(tess) = kernel::tessellate(&shape, 0.1) else {
+            return;
+        };
+        self.viewport.set_scene(Some(tess.mesh), Some(tess.edges));
+        self.scene_loaded = true;
+    }
 }
 
 impl eframe::App for ViewApp {
@@ -30,6 +44,9 @@ impl eframe::App for ViewApp {
             return;
         };
         self.viewport.init(render_state);
+        if !self.scene_loaded {
+            self.load_scene();
+        }
 
         // Camera input: left-drag orbit, middle/right-drag pan, wheel zoom.
         let mut orbit = (0.0, 0.0);
