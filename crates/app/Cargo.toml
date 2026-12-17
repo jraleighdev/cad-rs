@@ -11,4 +11,5 @@ path = "src/main.rs"
 eframe = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true }
+rfd = { workspace = true }
 kernel = { path = "../kernel" }

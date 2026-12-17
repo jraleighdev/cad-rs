@@ -1,4 +1,4 @@
-use kernel::{make_box, tessellate, KernelError};
+use kernel::{export_stl, make_box, tessellate, KernelError};
 
 #[test]
 fn box_volume() {
@@ -52,4 +52,24 @@ fn box_tessellation_corners_present() {
     // Edges overlay exists and is a line list (even count).
     assert_eq!(tess.edges.len() % 2, 0);
     assert!(!tess.edges.is_empty());
+}
+
+#[test]
+fn stl_file_written() {
+    let shape = make_box(50.0, 50.0, 25.0).expect("make_box");
+    let path = std::env::temp_dir().join("cad-rs-test-box.stl");
+    export_stl(&shape, &path).expect("export_stl");
+
+    let text = std::fs::read_to_string(&path).expect("stl file readable");
+    assert!(text.starts_with("solid"));
+    assert!(text.trim_end().ends_with("endsolid"));
+    // A box has exactly 12 triangles.
+    assert_eq!(text.matches("facet normal").count(), 12);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn stl_bad_path_is_error() {
+    let shape = make_box(50.0, 50.0, 25.0).expect("make_box");
+    assert!(export_stl(&shape, std::path::Path::new("/nonexistent-dir/x.stl")).is_err());
 }

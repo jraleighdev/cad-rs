@@ -349,6 +349,7 @@ fn fs_line(_in: LineOut) -> @location(0) vec4<f32> {
 "#;
 
 /// Owns the GPU viewport and draws it inside a central panel each frame.
+#[derive(Default)]
 pub struct Viewport {
     /// Pending scene: set by the UI thread, uploaded on next paint.
     pending_mesh: Option<Arc<kernel::Mesh>>,
@@ -356,17 +357,6 @@ pub struct Viewport {
     pending_version: u64,
     /// Whether GPU state has been registered with the egui_wgpu renderer.
     ready: bool,
-}
-
-impl Default for Viewport {
-    fn default() -> Self {
-        Self {
-            pending_mesh: None,
-            pending_edges: None,
-            pending_version: 0,
-            ready: false,
-        }
-    }
 }
 
 impl Viewport {

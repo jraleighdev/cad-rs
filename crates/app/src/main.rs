@@ -17,6 +17,7 @@ fn main() -> eframe::Result {
 struct ViewApp {
     camera: Camera,
     viewport: viewport::Viewport,
+    shape: Option<kernel::Shape>,
     scene_loaded: bool,
 }
 
@@ -29,7 +30,23 @@ impl ViewApp {
             return;
         };
         self.viewport.set_scene(Some(tess.mesh), Some(tess.edges));
+        self.shape = Some(shape);
         self.scene_loaded = true;
+    }
+
+    fn export_stl_dialog(&self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("part.stl")
+            .add_filter("STL mesh", &["stl"])
+            .save_file()
+        else {
+            return;
+        };
+        if let Some(shape) = &self.shape
+            && let Err(e) = kernel::export_stl(shape, &path)
+        {
+            eprintln!("STL export failed: {e:?}");
+        }
     }
 }
 
@@ -47,6 +64,15 @@ impl eframe::App for ViewApp {
         if !self.scene_loaded {
             self.load_scene();
         }
+
+        ui.menu_button("File", |ui| {
+            if ui.button("Export STL…").clicked() {
+                self.export_stl_dialog();
+            }
+            if ui.button("Quit").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
 
         // Camera input: left-drag orbit, middle/right-drag pan, wheel zoom.
         let mut orbit = (0.0, 0.0);

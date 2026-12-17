@@ -8,6 +8,7 @@ pub enum KernelError {
     InvalidDims,
     KernelFailed,
     TriangulationFailed,
+    StlWriteFailed,
 }
 
 /// Tessellation of a shape plus its visible edges as a line list.
@@ -28,6 +29,25 @@ fn explore_faces(shape: &Shape) -> Vec<cxx::UniquePtr<ffi::topo_ds::TopoDS_Face>
         explorer.pin_mut().Next();
     }
     faces
+}
+
+/// Write the shape as a binary STL file (triangulates at 0.001 mm chordal
+/// tolerance). Overwrites an existing file.
+pub fn export_stl(shape: &Shape, path: &std::path::Path) -> Result<(), KernelError> {
+    // OCCT's StlAPI_Writer does not mesh internally; triangulate first.
+    let mesher = ffi::b_rep_mesh::IncrementalMesh_new(&shape.inner, 0.001);
+    if !mesher.IsDone() {
+        return Err(KernelError::TriangulationFailed);
+    }
+    let mut writer = ffi::stl_api::StlAPI_Writer_new();
+    let Some(path_str) = path.to_str() else {
+        return Err(KernelError::StlWriteFailed);
+    };
+    if ffi::stl_api::write_stl(writer.pin_mut(), &shape.inner, path_str.to_string()) {
+        Ok(())
+    } else {
+        Err(KernelError::StlWriteFailed)
+    }
 }
 
 /// Tessellate the shape with the given linear deflection (mm).
