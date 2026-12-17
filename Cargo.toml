@@ -1,7 +1,8 @@
 [workspace]
-members = ["crates/app"]
+members = ["crates/app", "crates/kernel"]
 resolver = "2"
 
 [workspace.dependencies]
 eframe = "0.38"
 glam = "0.34"
+bytemuck = "1"

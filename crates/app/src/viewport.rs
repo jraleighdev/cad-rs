@@ -1,0 +1,421 @@
+use crate::camera::Camera;
+use eframe::egui;
+use eframe::egui_wgpu;
+use eframe::egui_wgpu::{CallbackResources, CallbackTrait, ScreenDescriptor};use eframe::wgpu;
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+
+/// Everything GPU-side for the 3D viewport. Lives in egui_wgpu's
+/// `CallbackResources`, accessed from prepare/paint and from the UI thread.
+pub struct ViewportState {
+    mesh_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    mesh_vb: wgpu::Buffer,
+    mesh_ib: wgpu::Buffer,
+    mesh_index_count: u32,
+    edge_vb: wgpu::Buffer,
+    edge_count: u32,
+    grid_vb: wgpu::Buffer,
+    grid_count: u32,
+    uploaded_version: u64,
+}
+
+impl ViewportState {
+    fn new(render_state: &egui_wgpu::RenderState) -> Self {
+        let device = &render_state.device;
+        let depth_format = wgpu::TextureFormat::Depth24Plus;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewport shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+
+        let uniform_buffer_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("uniform layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewport layout"),
+            bind_group_layouts: &[Some(&uniform_buffer_layout)],
+            immediate_size: 0,
+        });
+
+        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mesh pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mesh"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 24,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 12,
+                            shader_location: 1,
+                        },
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mesh"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: render_state.target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("line pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_line"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 0,
+                    }],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_line"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: render_state.target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view_proj uniform"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uniform bind group"),
+            layout: &uniform_buffer_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+
+        // 1 m ground grid, ±100 m.
+        let mut grid: Vec<[f32; 3]> = Vec::new();
+        for i in -100..=100 {
+            grid.push([i as f32, 0.0, -100.0]);
+            grid.push([i as f32, 0.0, 100.0]);
+            grid.push([-100.0, 0.0, i as f32]);
+            grid.push([100.0, 0.0, i as f32]);
+        }
+        let grid_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("grid vb"),
+            contents: bytemuck::cast_slice(&grid),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        let empty = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("empty vb"),
+            size: 1,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            mesh_pipeline,
+            line_pipeline,
+            bind_group,
+            uniform,
+            mesh_vb: empty.clone(),
+            mesh_ib: empty.clone(),
+            mesh_index_count: 0,
+            edge_vb: empty,
+            edge_count: 0,
+            grid_vb,
+            grid_count: grid.len() as u32,
+            uploaded_version: 0,
+        }
+    }
+
+    fn upload_scene(
+        &mut self,
+        device: &wgpu::Device,
+        mesh: Option<&kernel::Mesh>,
+        edges: Option<&[[f32; 3]]>,
+        version: u64,
+    ) {
+        if version == self.uploaded_version {
+            return;
+        }
+        if let Some(m) = mesh {
+            // Interleave position+normal per vertex: stride 24.
+            let inter: Vec<f32> = m
+                .positions
+                .iter()
+                .zip(&m.normals)
+                .flat_map(|(p, n)| p.iter().chain(n.iter()).copied())
+                .collect();
+            self.mesh_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh vb"),
+                contents: bytemuck::cast_slice(&inter),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            self.mesh_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh ib"),
+                contents: bytemuck::cast_slice(&m.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            self.mesh_index_count = m.indices.len() as u32;
+        } else {
+            self.mesh_index_count = 0;
+        }
+        if let Some(e) = edges {
+            self.edge_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("edge vb"),
+                contents: bytemuck::cast_slice(e),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            self.edge_count = e.len() as u32;
+        } else {
+            self.edge_count = 0;
+        }
+        self.uploaded_version = version;
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    view_proj: [[f32; 4]; 4],
+}
+
+/// Per-frame draw call: immutable snapshot the render thread can read.
+struct PaintJob {
+    view_proj: [[f32; 4]; 4],
+}
+
+impl CallbackTrait for PaintJob {
+    fn prepare(
+        &self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen: &ScreenDescriptor,
+        _encoder: &mut wgpu::CommandEncoder,
+        resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(state) = resources.get_mut::<ViewportState>() {
+            queue.write_buffer(
+                &state.uniform,
+                0,
+                bytemuck::bytes_of(&Uniforms {
+                    view_proj: self.view_proj,
+                }),
+            );
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: eframe::egui::epaint::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        resources: &CallbackResources,
+    ) {
+        let Some(state) = resources.get::<ViewportState>() else {
+            return;
+        };
+        render_pass.set_bind_group(0, &state.bind_group, &[]);
+
+        if state.mesh_index_count > 0 {
+            render_pass.set_pipeline(&state.mesh_pipeline);
+            render_pass.set_vertex_buffer(0, state.mesh_vb.slice(..));
+            render_pass.set_index_buffer(state.mesh_ib.slice(..), wgpu::IndexFormat::Uint32);
+            render_pass.draw_indexed(0..state.mesh_index_count, 0, 0..1);
+        }
+        if state.edge_count > 0 {
+            render_pass.set_pipeline(&state.line_pipeline);
+            render_pass.set_vertex_buffer(0, state.edge_vb.slice(..));
+            render_pass.draw(0..state.edge_count, 0..1);
+        }
+        render_pass.set_pipeline(&state.line_pipeline);
+        render_pass.set_vertex_buffer(0, state.grid_vb.slice(..));
+        render_pass.draw(0..state.grid_count, 0..1);
+    }
+}
+
+const SHADER: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct MeshOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+};
+
+@vertex
+fn vs_mesh(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>) -> MeshOut {
+    var out: MeshOut;
+    out.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    out.normal = normal;
+    return out;
+}
+
+@fragment
+fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.normal);
+    let light = normalize(vec3<f32>(0.5, 1.0, 0.4));
+    let diffuse = max(dot(n, light), 0.0);
+    let base = vec3<f32>(0.55, 0.60, 0.66);
+    let col = base * (0.35 + 0.65 * diffuse);
+    return vec4<f32>(col, 1.0);
+}
+
+struct LineOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_line(@location(0) pos: vec3<f32>) -> LineOut {
+    var out: LineOut;
+    out.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_line(_in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.25, 0.25, 0.28, 1.0);
+}
+"#;
+
+/// Owns the GPU viewport and draws it inside a central panel each frame.
+pub struct Viewport {
+    /// Pending scene: set by the UI thread, uploaded on next paint.
+    pending_mesh: Option<Arc<kernel::Mesh>>,
+    pending_edges: Option<Arc<Vec<[f32; 3]>>>,
+    pending_version: u64,
+    /// Whether GPU state has been registered with the egui_wgpu renderer.
+    ready: bool,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            pending_mesh: None,
+            pending_edges: None,
+            pending_version: 0,
+            ready: false,
+        }
+    }
+}
+
+impl Viewport {
+    /// Registers pipelines and buffers with the renderer. Idempotent.
+    pub fn init(&mut self, render_state: &egui_wgpu::RenderState) {
+        if self.ready {
+            return;
+        }
+        render_state
+            .renderer
+            .write()
+            .callback_resources
+            .insert(ViewportState::new(render_state));
+        self.ready = true;
+    }
+
+    /// Swap in a new scene; the next paint uploads it to the GPU.
+    #[allow(dead_code)] // used by Task 5 when the OCCT box arrives
+    pub fn set_scene(&mut self, mesh: Option<kernel::Mesh>, edges: Option<Vec<[f32; 3]>>) {
+        self.pending_mesh = mesh.map(Arc::new);
+        self.pending_edges = edges.map(Arc::new);
+        self.pending_version += 1;
+    }
+
+    pub fn paint(
+        &mut self,
+        ui: &mut egui::Ui,
+        render_state: &egui_wgpu::RenderState,
+        camera: &Camera,
+    ) {
+        let rect = ui.max_rect();
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        if let Some(state) = render_state
+            .renderer
+            .write()
+            .callback_resources
+            .get_mut::<ViewportState>()
+        {
+            state.upload_scene(
+                &render_state.device,
+                self.pending_mesh.as_deref(),
+                self.pending_edges.as_deref().map(|v| v.as_slice()),
+                self.pending_version,
+            );
+        }
+        let view_proj = (camera.projection(rect.aspect_ratio()) * camera.view()).to_cols_array_2d();
+        let callback = egui_wgpu::Callback::new_paint_callback(rect, PaintJob { view_proj });
+        ui.painter().add(callback);
+    }
+}
