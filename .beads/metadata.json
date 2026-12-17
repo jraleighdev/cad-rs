@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "cad_rs",
+  "project_id": "a62044c3-be19-4d0a-8000-db84c2945c96"
+}
