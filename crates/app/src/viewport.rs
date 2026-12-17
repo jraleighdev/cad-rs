@@ -159,7 +159,7 @@ impl ViewportState {
             }],
         });
 
-        // 1 m ground grid, ±100 m.
+        // 1 mm ground grid, ±100 mm.
         let mut grid: Vec<[f32; 3]> = Vec::new();
         for i in -100..=100 {
             grid.push([i as f32, 0.0, -100.0]);

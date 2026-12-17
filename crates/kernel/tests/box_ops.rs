@@ -73,3 +73,13 @@ fn stl_bad_path_is_error() {
     let shape = make_box(50.0, 50.0, 25.0).expect("make_box");
     assert!(export_stl(&shape, std::path::Path::new("/nonexistent-dir/x.stl")).is_err());
 }
+
+#[test]
+fn edge_overlay_is_topological_edges() {
+    let shape = make_box(50.0, 50.0, 25.0).expect("make_box");
+    let tess = tessellate(&shape, 0.1).expect("tessellate");
+    // A box has exactly 12 topological edges → 24 line-list positions.
+    // Faces carry coincident-but-distinct node copies, so dedup must be
+    // by position, not by vertex index.
+    assert_eq!(tess.edges.len(), 24, "edge overlay should be 12 deduped segments");
+}

@@ -1,7 +1,6 @@
 use crate::mesh::Mesh;
 use crate::shape::Shape;
 use opencascade_sys as ffi;
-use std::collections::hash_map::Entry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelError {
@@ -31,8 +30,9 @@ fn explore_faces(shape: &Shape) -> Vec<cxx::UniquePtr<ffi::topo_ds::TopoDS_Face>
     faces
 }
 
-/// Write the shape as a binary STL file (triangulates at 0.001 mm chordal
+/// Write the shape as an ASCII STL file (triangulates at 0.001 mm chordal
 /// tolerance). Overwrites an existing file.
+/// shortcut: ASCII STL (OCCT writer default), larger files than binary — switch to RWStl binary if size matters.
 pub fn export_stl(shape: &Shape, path: &std::path::Path) -> Result<(), KernelError> {
     // OCCT's StlAPI_Writer does not mesh internally; triangulate first.
     let mesher = ffi::b_rep_mesh::IncrementalMesh_new(&shape.inner, 0.001);
@@ -59,8 +59,11 @@ pub fn tessellate(shape: &Shape, linear_deflection: f64) -> Result<Tessellation,
     }
 
     let mut mesh = Mesh::default();
-    // Boundary edges: triangle edges used by exactly one triangle.
-    let mut boundary: std::collections::HashMap<[u32; 2], ()> = std::collections::HashMap::new();
+    // Face-perimeter edges: triangle edges used exactly once WITHIN a face's
+    // own triangulation (interior triangle edges are used twice there). OCCT
+    // gives each face its own triangulation with coincident-but-distinct node
+    // copies, so keys are positions (1 µm quantization), deduped across faces.
+    let mut boundary: std::collections::HashMap<[i64; 6], ()> = std::collections::HashMap::new();
 
     for face in explore_faces(shape) {
         let mut location = ffi::top_loc::Location_new();
@@ -88,6 +91,7 @@ pub fn tessellate(shape: &Shape, linear_deflection: f64) -> Result<Tessellation,
         }
 
         let reversed = face.Orientation() != ffi::top_abs::TopAbs_Orientation::TopAbs_FORWARD;
+        let mut face_edges: std::collections::HashMap<[i64; 6], u32> = std::collections::HashMap::new();
         for i in 1..=triangulation.NbTriangles() {
             let triangle = triangulation.Triangle(i);
             let (a, b, c) = {
@@ -99,32 +103,40 @@ pub fn tessellate(shape: &Shape, linear_deflection: f64) -> Result<Tessellation,
                 if reversed { (a, c, b) } else { (a, b, c) }
             };
             mesh.indices.extend_from_slice(&[a, b, c]);
-            // Record the triangle's edges; an edge seen twice is interior.
             for edge in [[a, b], [b, c], [c, a]] {
-                let key = if edge[0] < edge[1] { edge } else { [edge[1], edge[0]] };
-                match boundary.entry(key) {
-                    Entry::Vacant(e) => {
-                        e.insert(());
-                    }
-                    Entry::Occupied(e) => {
-                        e.remove();
-                    }
-                }
+                let key = position_key(&mesh.positions, edge[0], edge[1]);
+                *face_edges.entry(key).or_insert(0) += 1;
+            }
+        }
+        for (key, count) in face_edges {
+            if count == 1 {
+                boundary.insert(key, ());
             }
         }
     }
 
-    // The same face triangulation node is shared between faces, so a
-    // boundary edge used once is a silhouette/topological edge.
+    // Sorted for a deterministic overlay order.
+    let mut keys: Vec<_> = boundary.into_keys().collect();
+    keys.sort();
     let mut edges = Vec::new();
-    let mut boundary: Vec<_> = boundary.into_keys().collect();
-    boundary.sort();
-    for [a, b] in boundary {
-        edges.push(mesh.positions[a as usize]);
-        edges.push(mesh.positions[b as usize]);
+    for key in keys {
+        edges.push([key[0] as f32 / 1e6, key[1] as f32 / 1e6, key[2] as f32 / 1e6]);
+        edges.push([key[3] as f32 / 1e6, key[4] as f32 / 1e6, key[5] as f32 / 1e6]);
     }
 
     Ok(Tessellation { mesh, edges })
+}
+
+/// Quantized position key for a triangle edge: (endpoint A xyz, endpoint B xyz),
+/// endpoints ordered, at 1 µm resolution. Coincident node copies from
+/// different faces collapse to the same key.
+fn position_key(positions: &[[f32; 3]], a: u32, b: u32) -> [i64; 6] {
+    const SCALE: f32 = 1e6; // 1e-6 mm resolution
+    let pa = positions[a as usize];
+    let pb = positions[b as usize];
+    let qa: [i64; 3] = pa.map(|v| (v * SCALE).round() as i64);
+    let qb: [i64; 3] = pb.map(|v| (v * SCALE).round() as i64);
+    if qa <= qb { [qa[0], qa[1], qa[2], qb[0], qb[1], qb[2]] } else { [qb[0], qb[1], qb[2], qa[0], qa[1], qa[2]] }
 }
 
 /// An axis-aligned box with one corner at the origin, extending into
