@@ -387,6 +387,19 @@ fn grid_geometry(plane: model::Plane, cu: f64, cv: f64, pitch: f64, divisions: i
     segs
 }
 
+/// Compact solver status for the toolbar: empty until the first edit.
+/// ASCII markers only — the kittest font set has no ✓/⚠ glyphs.
+fn status_text(status: Option<model::SolveStatus>) -> String {
+    match status {
+        None => String::new(),
+        Some(model::SolveStatus::SolvedOk { dof }) => format!("OK {dof} dof"),
+        Some(model::SolveStatus::RedundantOk) => "OK redundant".to_string(),
+        Some(model::SolveStatus::Inconsistent) => "! inconsistent".to_string(),
+        Some(model::SolveStatus::DidntConverge) => "! no convergence".to_string(),
+        Some(model::SolveStatus::TooManyUnknowns) => "! too many unknowns".to_string(),
+    }
+}
+
 /// Distance from a point to a segment in the plane.
 fn dist_point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     let abx = bx - ax;
@@ -539,8 +552,21 @@ mod tests {
     }
 
     #[test]
-    fn escape_clears_tool_and_chain() {
-        let mut app = ViewApp::default();
+    fn status_text_is_compact_and_warns() {
+        use model::SolveStatus;
+        assert_eq!(status_text(None), "");
+        assert_eq!(status_text(Some(SolveStatus::SolvedOk { dof: 3 })), "OK 3 dof");
+        assert_eq!(status_text(Some(SolveStatus::RedundantOk)), "OK redundant");
+        assert_eq!(status_text(Some(SolveStatus::Inconsistent)), "! inconsistent");
+        assert_eq!(status_text(Some(SolveStatus::DidntConverge)), "! no convergence");
+        assert_eq!(
+            status_text(Some(SolveStatus::TooManyUnknowns)),
+            "! too many unknowns"
+        );
+    }
+
+    #[test]
+    fn escape_clears_tool_and_chain() {        let mut app = ViewApp::default();
         app.enter_sketch();
         app.tool = Tool::Line;
         let p = app.sketch.add_point(0.0, 0.0);
@@ -683,6 +709,18 @@ impl eframe::App for ViewApp {
                         self.select_plane(plane);
                     }
                 }
+                ui.separator();
+                let text = status_text(self.last_status);
+                if !text.is_empty() {
+                    let warn = text.starts_with('!');
+                    ui.label(
+                        egui::RichText::new(text).color(if warn {
+                            egui::Color32::from_rgb(255, 140, 60)
+                        } else {
+                            egui::Color32::from_rgb(120, 220, 160)
+                        }),
+                    );
+                }
                 if ui.button("Clear").clicked() {
                     self.sketch = model::Sketch::new();
                     self.tool = Tool::None;
@@ -797,11 +835,11 @@ impl eframe::App for ViewApp {
         let mut cursor_plane: Option<(f64, f64)> = None;
         ui.ctx().input(|i| {
             let p = &i.pointer;
-            if self.mode == Mode::Orbit {
-                if p.primary_down() {
-                    let d = p.delta();
-                    orbit = (d.x * 0.01, d.y * 0.01);
-                }
+            if self.mode == Mode::Orbit
+                && p.primary_down()
+            {
+                let d = p.delta();
+                orbit = (d.x * 0.01, d.y * 0.01);
             }
             // Pan with middle/right-drag works in both modes.
             if p.middle_down() || p.secondary_down() {
