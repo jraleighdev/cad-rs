@@ -417,6 +417,10 @@ impl eframe::App for ViewApp {
         let mut pan = (0.0, 0.0);
         let mut zoom = 1.0f32;
         let mut clicked: Option<egui::Pos2> = None;
+        // NOTE: capture egui-level state BEFORE the input() closure — egui's
+        // locks are non-reentrant, and calling ctx methods inside input()
+        // deadlocks (epaint RwLock debug panic).
+        let over_ui = ui.ctx().is_pointer_over_egui();
         ui.ctx().input(|i| {
             let p = &i.pointer;
             if self.mode == Mode::Orbit {
@@ -434,7 +438,7 @@ impl eframe::App for ViewApp {
             {
                 // Route the decision through the tested gate: with a tool
                 // active it draws; with no tool it selects.
-                if click_routes_to_sketch(self.mode, self.tool, ui.ctx().is_pointer_over_egui()) {
+                if click_routes_to_sketch(self.mode, self.tool, over_ui) {
                     clicked = Some(p.interact_pos().unwrap());
                 }
             }
