@@ -209,20 +209,6 @@ impl ViewportState {
             wgpu::CompareFunction::Always,
         );
 
-        // 1 mm ground grid, ±100 mm.
-        let mut grid: Vec<[f32; 3]> = Vec::new();
-        for i in -100..=100 {
-            grid.push([i as f32, 0.0, -100.0]);
-            grid.push([i as f32, 0.0, 100.0]);
-            grid.push([-100.0, 0.0, i as f32]);
-            grid.push([100.0, 0.0, i as f32]);
-        }
-        let grid_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("grid vb"),
-            contents: bytemuck::cast_slice(&grid),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
         let empty = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("empty vb"),
             size: 1,
@@ -242,8 +228,8 @@ impl ViewportState {
             mesh_index_count: 0,
             edge_vb: empty.clone(),
             edge_count: 0,
-            grid_vb,
-            grid_count: grid.len() as u32,
+            grid_vb: empty.clone(),
+            grid_count: 0,
             sketch_vb: empty.clone(),
             sketch_count: 0,
             highlight_vb: empty,
@@ -304,6 +290,15 @@ impl ViewportState {
             usage: wgpu::BufferUsages::VERTEX,
         });
         self.sketch_count = segments.len() as u32;
+    }
+
+    fn upload_grid(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
+        self.grid_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("grid vb"),
+            contents: bytemuck::cast_slice(segments),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.grid_count = segments.len() as u32;
     }
 
     fn upload_highlight(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
@@ -453,6 +448,8 @@ pub struct Viewport {
     pending_sketch: Option<Arc<Vec<[f32; 3]>>>,
     pending_highlight: Option<Arc<Vec<[f32; 3]>>>,
     sketch_version: u64,
+    pending_grid: Option<Arc<Vec<[f32; 3]>>>,
+    grid_version: u64,
     /// Whether GPU state has been registered with the egui_wgpu renderer.
     ready: bool,
 }
@@ -477,6 +474,12 @@ impl Viewport {
         self.pending_sketch = Some(Arc::new(normal));
         self.pending_highlight = Some(Arc::new(highlighted));
         self.sketch_version += 1;
+    }
+
+    /// Swap in a new grid (line-list segments on the sketch plane).
+    pub fn set_grid(&mut self, segments: Vec<[f32; 3]>) {
+        self.pending_grid = Some(Arc::new(segments));
+        self.grid_version += 1;
     }
 
     /// Swap in a new scene; the next paint uploads it to the GPU.
@@ -516,6 +519,9 @@ impl Viewport {
             }
             if let Some(hl) = self.pending_highlight.take() {
                 state.upload_highlight(&render_state.device, &hl);
+            }
+            if let Some(g) = self.pending_grid.take() {
+                state.upload_grid(&render_state.device, &g);
             }
         }
         let view_proj = (camera.projection(rect.aspect_ratio()) * camera.view()).to_cols_array_2d();
