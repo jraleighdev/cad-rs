@@ -55,8 +55,87 @@ pub enum SketchError {
     UnknownConstraint,
 }
 
+/// The three origin planes a sketch can live on. `u`/`v` are the sketch's
+/// in-plane coordinates; `normal` is the plane's world-space normal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plane {
+    XY,
+    YZ,
+    XZ,
+}
+
+impl Plane {
+    /// Sketch (u, v) → world (mm).
+    pub fn to_world(&self, u: f64, v: f64) -> [f64; 3] {
+        match self {
+            Plane::XY => [u, v, 0.0],
+            Plane::YZ => [0.0, u, v],
+            Plane::XZ => [u, 0.0, v],
+        }
+    }
+
+    /// World-space unit normal.
+    pub fn normal(&self) -> [f64; 3] {
+        match self {
+            Plane::XY => [0.0, 0.0, 1.0],
+            Plane::YZ => [1.0, 0.0, 0.0],
+            Plane::XZ => [0.0, -1.0, 0.0],
+        }
+    }
+
+    /// Basis vectors (world) for u and v.
+    pub fn basis(&self) -> ([f64; 3], [f64; 3]) {
+        match self {
+            Plane::XY => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            Plane::YZ => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            Plane::XZ => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        }
+    }
+
+    /// Unit quaternion (qw, qx, qy, qz) whose rotated basis vectors are
+    /// exactly this plane's U, V, N — the form libslvs expects for the
+    /// workplane's normal entity. Rotation-matrix columns are U, V, N;
+    /// Shepperd's method, indices per that convention.
+    pub fn quaternion(&self) -> [f64; 4] {
+        let (u, v) = self.basis();
+        let n = self.normal();
+        let (m00, m01, m02) = (u[0], v[0], n[0]);
+        let (m10, m11, m12) = (u[1], v[1], n[1]);
+        let (m20, m21, m22) = (u[2], v[2], n[2]);
+        let trace = m00 + m11 + m22;
+        let (qw, qx, qy, qz);
+        if trace > 0.0 {
+            let s = (trace + 1.0).sqrt() * 2.0;
+            qw = 0.25 * s;
+            qx = (m21 - m12) / s;
+            qy = (m02 - m20) / s;
+            qz = (m10 - m01) / s;
+        } else if m00 > m11 && m00 > m22 {
+            let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+            qw = (m21 - m12) / s;
+            qx = 0.25 * s;
+            qy = (m01 + m10) / s;
+            qz = (m02 + m20) / s;
+        } else if m11 > m22 {
+            let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+            qw = (m02 - m20) / s;
+            qx = (m01 + m10) / s;
+            qy = 0.25 * s;
+            qz = (m12 + m21) / s;
+        } else {
+            let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+            qw = (m10 - m01) / s;
+            qx = (m02 + m20) / s;
+            qy = (m12 + m21) / s;
+            qz = 0.25 * s;
+        }
+        [qw, qx, qy, qz]
+    }
+}
+
 #[derive(Debug)]
 pub struct Sketch {
+    pub plane: Plane,
     pub points: Vec<Point2>,
     pub entities: Vec<SketchEntity>,
     pub constraints: Vec<SketchConstraint>,
@@ -78,7 +157,13 @@ impl Default for Sketch {
 impl Sketch {
     /// A sketch on the XY workplane with its origin anchored.
     pub fn new() -> Self {
+        Self::on_plane(Plane::XY)
+    }
+
+    /// A sketch on one of the three origin planes.
+    pub fn on_plane(plane: Plane) -> Self {
         let mut sk = Sketch {
+            plane,
             points: Vec::new(),
             entities: Vec::new(),
             constraints: Vec::new(),
@@ -87,9 +172,10 @@ impl Sketch {
             next_entity: SKETCH_ENTITY_BASE,
             next_param: SKETCH_PARAM_BASE,
         };
-        // Workplane group: origin point (params 1,2,3), identity normal
-        // (params 4..8 → qw,qx,qy,qz), workplane entity.
-        for (h, v) in [(1, 0.0), (2, 0.0), (3, 0.0), (4, 1.0), (5, 0.0), (6, 0.0), (7, 0.0)] {
+        // Workplane group: origin point (params 1,2,3, world origin for all
+        // planes), normal quaternion (params 4..8) for the plane's basis.
+        let [qw, qx, qy, qz] = plane.quaternion();
+        for (h, v) in [(1, 0.0), (2, 0.0), (3, 0.0), (4, qw), (5, qx), (6, qy), (7, qz)] {
             sk.params.insert(h, v);
         }
         sk

@@ -63,6 +63,61 @@ fn single_point_no_constraints_solves() {
 }
 
 #[test]
+fn yz_plane_solves_dimension_and_maps_world() {
+    // Sketch on the YZ plane: u→world y, v→world z.
+    let mut sk = Sketch::on_plane(model::Plane::YZ);
+    let a = sk.add_point(5.0, 0.0);
+    let b = sk.add_point(20.0, 0.0);
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0 })
+        .unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    let (au, av) = sk.point_pos(a);
+    let (bu, bv) = sk.point_pos(b);
+    let d = ((bu - au).powi(2) + (bv - av).powi(2)).sqrt();
+    assert!((d - 30.0).abs() < 1e-6, "got {d}");
+    // World mapping: a point at u=10,v=20 is (0, 10, 20) in mm.
+    assert_eq!(model::Plane::YZ.to_world(10.0, 20.0), [0.0, 10.0, 20.0]);
+}
+
+#[test]
+fn xz_plane_solves_dimension_and_maps_world() {
+    let mut sk = Sketch::on_plane(model::Plane::XZ);
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(40.0, 0.0);
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 40.0 })
+        .unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    // u→world x, v→world z.
+    assert_eq!(model::Plane::XZ.to_world(7.0, 9.0), [7.0, 0.0, 9.0]);
+}
+
+#[test]
+fn plane_quaternions_match_basis() {
+    // The solver's normal entity is a quaternion; reconstruct its basis with
+    // the same formulas slvs.h documents (U=rot(x̂), V=rot(ŷ), N=rot(ẑ)) and
+    // check against each plane's basis.
+    fn basis(quat: [f64; 4]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let [w, x, y, z] = quat;
+        let u = [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (z * x - w * y)];
+        let v = [2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)];
+        let n = [2.0 * (z * x + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)];
+        (u, v, n)
+    }
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    for (plane, u, v, n) in [
+        (model::Plane::XY, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        (model::Plane::YZ, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        (model::Plane::XZ, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]),
+    ] {
+        let q = plane.quaternion();
+        let (uq, vq, nq) = basis(q);
+        assert!((0..3).all(|i| near(u[i], uq[i])), "{plane:?} U {uq:?}");
+        assert!((0..3).all(|i| near(v[i], vq[i])), "{plane:?} V {vq:?}");
+        assert!((0..3).all(|i| near(n[i], nq[i])), "{plane:?} N {nq:?}");
+    }
+}
+
+#[test]
 fn distinct_points_same_position_stay_distinct() {
     let mut sk = Sketch::new();
     let a = sk.add_point(10.0, 20.0);

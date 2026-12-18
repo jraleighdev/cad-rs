@@ -1,4 +1,4 @@
 pub mod sketch;
 
-pub use sketch::{Sketch, SketchConstraint, SketchEntity, SketchError, Point2};
+pub use sketch::{Plane, Point2, Sketch, SketchConstraint, SketchEntity, SketchError};
 pub use solver::SolveStatus;
