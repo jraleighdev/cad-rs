@@ -140,6 +140,9 @@ pub struct Sketch {
     pub entities: Vec<SketchEntity>,
     pub constraints: Vec<SketchConstraint>,
     pub params: BTreeMap<u32, f64>,
+    /// Indexes into `constraints` the solver blamed for the last failed
+    /// solve; empty after a successful solve.
+    pub failed_constraints: Vec<usize>,
     next_point: u32,
     next_entity: u32,
     next_param: u32,
@@ -168,6 +171,7 @@ impl Sketch {
             entities: Vec::new(),
             constraints: Vec::new(),
             params: BTreeMap::new(),
+            failed_constraints: Vec::new(),
             next_point: SKETCH_POINT_BASE,
             next_entity: SKETCH_ENTITY_BASE,
             next_param: SKETCH_PARAM_BASE,
@@ -434,6 +438,13 @@ impl Sketch {
         for h in self.params.keys().copied().collect::<Vec<_>>() {
             self.params.insert(h, sys.param_value(h));
         }
+        // Solver handles are 1000 + constraint index.
+        self.failed_constraints = sys
+            .failed_constraints()
+            .iter()
+            .map(|h| (*h - 1000) as usize)
+            .filter(|i| *i < self.constraints.len())
+            .collect();
         status
     }
 }

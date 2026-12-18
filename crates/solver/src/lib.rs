@@ -96,6 +96,9 @@ pub struct System {
     entities: Vec<SlvsEntity>,
     constraints: Vec<SlvsConstraint>,
     dragged: Vec<u32>,
+    /// Handles of constraints the solver blamed for the last failed solve
+    /// (only populated when the solve failed).
+    failed: Vec<u32>,
 }
 
 impl System {
@@ -257,8 +260,15 @@ impl System {
             .unwrap_or(f64::NAN)
     }
 
+    /// Handles of the constraints the solver blamed for the last failed
+    /// solve (empty after a successful solve).
+    pub fn failed_constraints(&self) -> &[u32] {
+        &self.failed
+    }
+
     /// Solve group `hg` in place: parameter values are updated in `self`.
     pub fn solve(&mut self, group: u32) -> SolveStatus {
+        let mut failed: Vec<u32> = vec![0; self.constraints.len().max(1)];
         let mut sys = SlvsSystem {
             param: self.params.as_mut_ptr(),
             params: self.params.len() as i32,
@@ -268,16 +278,22 @@ impl System {
             constraints: self.constraints.len() as i32,
             dragged: self.dragged.as_mut_ptr(),
             ndragged: self.dragged.len() as i32,
-            calculate_faileds: 0,
-            failed: std::ptr::null_mut(),
-            faileds: 0,
+            calculate_faileds: 1,
+            failed: failed.as_mut_ptr(),
+            faileds: failed.len() as i32,
             dof: 0,
             result: 0,
         };
         // SAFETY: Slvs_System fields point at our live buffers, laid out
-        // exactly per slvs.h; Slvs_Solve only mutates param values in place.
+        // exactly per slvs.h; Slvs_Solve only mutates param values in place
+        // and writes failing constraint handles into `failed`.
         let _guard = SOLVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { Slvs_Solve(&mut sys, group) };
+        let n = (sys.faileds as usize).min(failed.len());
+        self.failed = failed[..n].to_vec();
+        if !matches!(sys.result, 1 | 2 | 4) {
+            self.failed.clear();
+        }
         match sys.result {
             0 => SolveStatus::SolvedOk {
                 dof: sys.dof as u32,
@@ -334,5 +350,19 @@ mod tests {
         let dx = sys.param_value(12) - sys.param_value(10);
         let dy = sys.param_value(13) - sys.param_value(11);
         assert!((dx * dx + dy * dy).sqrt() - 10.0 < 1e-6);
+    }
+
+    #[test]
+    fn inconsistent_reports_failing_constraints() {
+        let mut sys = system_with_two_points();
+        sys.add_constraint_distance(1000, 1, 110, 120, 30.0);
+        sys.add_constraint_distance(1001, 1, 110, 120, 40.0);
+        assert!(matches!(sys.solve(1), SolveStatus::Inconsistent));
+        let failed = sys.failed_constraints();
+        assert!(!failed.is_empty(), "at least one failing constraint reported");
+        assert!(
+            failed.iter().all(|h| *h == 1000 || *h == 1001),
+            "failed {failed:?}"
+        );
     }
 }

@@ -703,27 +703,43 @@ impl eframe::App for ViewApp {
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
                     for (idx, c) in constraints.iter().enumerate() {
+                        let failed = self.sketch.failed_constraints.contains(&idx);
                         ui.horizontal(|ui| {
                             let idx = idx as u32;
+                            let mark = if failed { "⚠ " } else { "" };
                             match *c {
                                 model::SketchConstraint::Distance { value, .. } => {
-                                    ui.label("dist");
-                                    let mut v = value;
-                                    if ui.add(egui::DragValue::new(&mut v).speed(0.5)).changed() {
+                                    ui.label(format!("{mark}dist"));
+                                    let mut v = value.max(0.01);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut v)
+                                                .speed(0.5)
+                                                .range(0.01..=f64::MAX),
+                                        )
+                                        .changed()
+                                    {
                                         let _ = self.sketch.set_dimension(idx, v);
                                         re_solve_needed = true;
                                     }
                                 }
                                 model::SketchConstraint::Diameter { value, .. } => {
-                                    ui.label("⌀");
-                                    let mut v = value;
-                                    if ui.add(egui::DragValue::new(&mut v).speed(0.5)).changed() {
+                                    ui.label(format!("{mark}⌀"));
+                                    let mut v = value.max(0.01);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut v)
+                                                .speed(0.5)
+                                                .range(0.01..=f64::MAX),
+                                        )
+                                        .changed()
+                                    {
                                         let _ = self.sketch.set_dimension(idx, v);
                                         re_solve_needed = true;
                                     }
                                 }
                                 model::SketchConstraint::Coincident { .. } => {
-                                    ui.label("coincident");
+                                    ui.label(format!("{mark}coincident"));
                                 }
                             }
                             if ui.button("✕").clicked() {

@@ -43,7 +43,7 @@ fn diameter_solves_circle() {
 }
 
 #[test]
-fn inconsistent_reports_error() {
+fn inconsistent_reports_failing_indexes() {
     let mut sk = Sketch::new();
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(50.0, 0.0);
@@ -53,6 +53,26 @@ fn inconsistent_reports_error() {
         .unwrap();
     let status = sk.solve();
     assert!(!matches!(status, SolveStatus::SolvedOk { .. }));
+    // The solver reports a non-empty subset of the conflicting constraints.
+    let failed = sk.failed_constraints.iter().copied().collect::<std::collections::HashSet<_>>();
+    assert!(!failed.is_empty());
+    assert!(failed.is_subset(&[0usize, 1].into_iter().collect()));
+}
+
+#[test]
+fn consistent_solve_clears_failures() {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(50.0, 0.0);
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0 })
+        .unwrap();
+    sk.solve();
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 40.0 })
+        .unwrap();
+    sk.solve();
+    sk.remove_constraint(1);
+    sk.solve();
+    assert!(sk.failed_constraints.is_empty());
 }
 
 #[test]
