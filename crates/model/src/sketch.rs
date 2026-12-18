@@ -163,6 +163,13 @@ impl Sketch {
         }
     }
 
+    /// Remove a constraint by index.
+    pub fn remove_constraint(&mut self, index: u32) {
+        if (index as usize) < self.constraints.len() {
+            self.constraints.remove(index as usize);
+        }
+    }
+
     /// Solved (u, v) of a point.
     pub fn point_pos(&self, id: u32) -> (f64, f64) {
         if id == ORIGIN_POINT {

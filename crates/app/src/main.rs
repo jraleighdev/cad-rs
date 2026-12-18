@@ -28,6 +28,12 @@ enum Tool {
     Circle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Selection {
+    Line(u32),
+    Circle(u32),
+}
+
 #[derive(Default)]
 struct ViewApp {
     camera: Camera,
@@ -40,6 +46,8 @@ struct ViewApp {
     sketch_dirty: bool,
     /// Last placed point, for chaining lines and centering circles.
     sketch_last_point: Option<u32>,
+    selected: Option<Selection>,
+    last_status: Option<model::SolveStatus>,
 }
 
 impl ViewApp {
@@ -103,16 +111,19 @@ impl ViewApp {
 
     /// Handle a primary click in sketch mode at plane coordinates.
     fn sketch_click(&mut self, pos: (f64, f64)) {
+        if self.tool == Tool::None {
+            self.try_select(pos);
+            return;
+        }
         match self.tool {
-            Tool::None => {}
+            Tool::None => {} // handled by the early return above
             Tool::Line => {
                 let p = self.sketch.add_point(pos.0, pos.1);
                 if let Some(a) = self.sketch_last_point {
                     self.sketch.add_line(a, p);
                 }
                 self.sketch_last_point = Some(p);
-                self.sketch.solve();
-                self.sketch_dirty = true;
+                self.re_solve();
             }
             Tool::Circle => match self.sketch_last_point {
                 None => {
@@ -124,11 +135,80 @@ impl ViewApp {
                     let r = ((pos.0 - cx).powi(2) + (pos.1 - cy).powi(2)).sqrt().max(0.5);
                     self.sketch.add_circle(c, r);
                     self.sketch_last_point = None;
-                    self.sketch.solve();
-                    self.sketch_dirty = true;
+                    self.re_solve();
                 }
             },
         }
+    }
+
+    fn re_solve(&mut self) {
+        self.last_status = Some(self.sketch.solve());
+        self.sketch_dirty = true;
+    }
+
+    /// Select the nearest line/circle within a small plane distance.
+    fn try_select(&mut self, pos: (f64, f64)) {
+        const THRESHOLD: f64 = 2.5; // mm
+        let mut best: Option<(f64, Selection)> = None;
+        for e in &self.sketch.entities {
+            let d = match *e {
+                model::SketchEntity::Line { p1, p2, .. } => {
+                    let (ax, ay) = self.sketch.point_pos(p1);
+                    let (bx, by) = self.sketch.point_pos(p2);
+                    dist_point_segment(pos.0, pos.1, ax, ay, bx, by)
+                }
+                model::SketchEntity::Circle { id, .. } => {
+                    let ((cx, cy), r) = self.sketch.circle_center_radius(id);
+                    let d = ((pos.0 - cx).powi(2) + (pos.1 - cy).powi(2)).sqrt();
+                    (d - r).abs()
+                }
+            };
+            if d < THRESHOLD && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some(match *e {
+                    model::SketchEntity::Line { id, .. } => (d, Selection::Line(id)),
+                    model::SketchEntity::Circle { id, .. } => (d, Selection::Circle(id)),
+                });
+            }
+        }
+        self.selected = best.map(|(_, s)| s);
+    }
+
+    /// Add a dimension to the current selection at its current size.
+    fn add_dimension_to_selection(&mut self) {
+        let Some(sel) = self.selected else { return };
+        let constraint = match sel {
+            Selection::Line(id) => {
+                let Some((a, b)) = self.sketch.entities.iter().find_map(|e| match *e {
+                    model::SketchEntity::Line { id: i, p1, p2 } if i == id => Some((p1, p2)),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                let (ax, ay) = self.sketch.point_pos(a);
+                let (bx, by) = self.sketch.point_pos(b);
+                model::SketchConstraint::Distance {
+                    a,
+                    b,
+                    value: ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt(),
+                }
+            }
+            Selection::Circle(id) => {
+                let Some(radius) = self.sketch.entities.iter().find_map(|e| match *e {
+                    model::SketchEntity::Circle {
+                        id: i, radius_param, ..
+                    } if i == id => Some(self.sketch.params[&radius_param]),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                model::SketchConstraint::Diameter {
+                    circle: id,
+                    value: radius * 2.0,
+                }
+            }
+        };
+        let _ = self.sketch.add_constraint(constraint);
+        self.re_solve();
     }
 
     fn export_stl_dialog(&self) {
@@ -145,6 +225,20 @@ impl ViewApp {
             eprintln!("STL export failed: {e:?}");
         }
     }
+}
+
+/// Distance from a point to a segment in the plane.
+fn dist_point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len2 = abx * abx + aby * aby;
+    if len2 < 1e-12 {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0);
+    let cx = ax + t * abx;
+    let cy = ay + t * aby;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
 }
 
 impl eframe::App for ViewApp {
@@ -188,19 +282,89 @@ impl eframe::App for ViewApp {
                 if ui.button("Line").clicked() {
                     self.tool = Tool::Line;
                     self.sketch_last_point = None;
+                    self.selected = None;
                 }
                 if ui.button("Circle").clicked() {
                     self.tool = Tool::Circle;
                     self.sketch_last_point = None;
+                    self.selected = None;
                 }
                 if ui.button("Clear").clicked() {
                     self.sketch = model::Sketch::new();
                     self.tool = Tool::None;
                     self.sketch_last_point = None;
+                    self.selected = None;
+                    self.last_status = None;
                     self.sketch_dirty = true;
                 }
             }
         });
+
+        // Dimension panel (sketch mode only): floating window, right side.
+        if self.mode == Mode::Sketch {
+            let mut re_solve_needed = false;
+            let constraints = self.sketch.constraints.clone();
+            egui::Window::new("Dimensions")
+                .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    for (idx, c) in constraints.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let idx = idx as u32;
+                            match *c {
+                                model::SketchConstraint::Distance { value, .. } => {
+                                    ui.label("dist");
+                                    let mut v = value;
+                                    if ui.add(egui::DragValue::new(&mut v).speed(0.5)).changed() {
+                                        let _ = self.sketch.set_dimension(idx, v);
+                                        re_solve_needed = true;
+                                    }
+                                }
+                                model::SketchConstraint::Diameter { value, .. } => {
+                                    ui.label("⌀");
+                                    let mut v = value;
+                                    if ui.add(egui::DragValue::new(&mut v).speed(0.5)).changed() {
+                                        let _ = self.sketch.set_dimension(idx, v);
+                                        re_solve_needed = true;
+                                    }
+                                }
+                                model::SketchConstraint::Coincident { .. } => {
+                                    ui.label("coincident");
+                                }
+                            }
+                            if ui.button("✕").clicked() {
+                                self.sketch.remove_constraint(idx);
+                                re_solve_needed = true;
+                            }
+                        });
+                    }
+                    ui.separator();
+                    let sel_label = match self.selected {
+                        Some(Selection::Line(_)) => "line selected — Add Distance",
+                        Some(Selection::Circle(_)) => "circle selected — Add Diameter",
+                        None => "click an entity to select",
+                    };
+                    ui.label(sel_label);
+                    if self.selected.is_some() && ui.button("Add Dimension").clicked() {
+                        self.add_dimension_to_selection();
+                        re_solve_needed = true;
+                    }
+                    ui.separator();
+                    ui.label(match self.last_status {
+                        Some(model::SolveStatus::SolvedOk { dof }) => {
+                            format!("OK — {dof} degrees of freedom left")
+                        }
+                        Some(model::SolveStatus::RedundantOk) => "OK (redundant constraints)".to_string(),
+                        Some(model::SolveStatus::Inconsistent) => "⚠ inconsistent constraints".to_string(),
+                        Some(model::SolveStatus::DidntConverge) => "⚠ did not converge".to_string(),
+                        Some(model::SolveStatus::TooManyUnknowns) => "⚠ too many unknowns".to_string(),
+                        None => "no sketch edits yet".to_string(),
+                    });
+                });
+            if re_solve_needed {
+                self.re_solve();
+            }
+        }
 
         let rect = ui.max_rect();
 
@@ -234,15 +398,16 @@ impl eframe::App for ViewApp {
         self.camera.zoom(zoom);
 
         if let Some(screen_pos) = clicked {
-            let ndc = egui::Pos2::ZERO;
-            let _ = ndc;
-            let ndc = glam::Vec2::new(
-                2.0 * (screen_pos.x - rect.left()) / rect.width() - 1.0,
-                1.0 - 2.0 * (screen_pos.y - rect.top()) / rect.height(),
-            );
-            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
-            if let Some(plane_pos) = ray_plane_z0(origin, dir) {
-                self.sketch_click((plane_pos.x as f64, plane_pos.y as f64));
+            // Don't draw through UI surfaces (toolbar, dimension window).
+            if !ui.ctx().is_pointer_over_egui() {
+                let ndc = glam::Vec2::new(
+                    2.0 * (screen_pos.x - rect.left()) / rect.width() - 1.0,
+                    1.0 - 2.0 * (screen_pos.y - rect.top()) / rect.height(),
+                );
+                let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
+                if let Some(plane_pos) = ray_plane_z0(origin, dir) {
+                    self.sketch_click((plane_pos.x as f64, plane_pos.y as f64));
+                }
             }
         }
 

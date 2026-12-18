@@ -64,3 +64,34 @@ fn distinct_points_same_position_stay_distinct() {
     assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
     assert_eq!(sk.point_pos(a), sk.point_pos(b));
 }
+
+#[test]
+fn edit_dimension_resolves() {
+    // Line with distance 50; set_dimension → 30; solve; |B-A| == 30.
+    let mut sk = Sketch::new();
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(50.0, 0.0);
+    let idx = sk
+        .add_constraint(SketchConstraint::Distance { a, b, value: 50.0 })
+        .unwrap();
+    sk.solve();
+    sk.set_dimension(idx, 30.0).unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    let (ax, ay) = sk.point_pos(a);
+    let (bx, by) = sk.point_pos(b);
+    let d = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+    assert!((d - 30.0).abs() < 1e-6, "got {d}");
+}
+
+#[test]
+fn remove_constraint_unconstrains() {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(50.0, 0.0);
+    let idx = sk
+        .add_constraint(SketchConstraint::Distance { a, b, value: 30.0 })
+        .unwrap();
+    sk.solve();
+    sk.remove_constraint(idx);
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+}
