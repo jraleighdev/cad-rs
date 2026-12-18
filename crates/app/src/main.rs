@@ -242,10 +242,10 @@ fn dist_point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f
 }
 
 /// Whether a primary click routes into the sketch (drawing or selection).
-/// Any click in sketch mode over the viewport counts: with a tool active it
-/// draws; with no tool it selects.
-fn click_routes_to_sketch(mode: Mode, _tool: Tool, over_ui: bool) -> bool {
-    mode == Mode::Sketch && !over_ui
+/// Widget arbitration is egui's job (the viewport response loses to buttons
+/// and windows drawn later); this only decides mode.
+fn click_routes_to_sketch(mode: Mode) -> bool {
+    mode == Mode::Sketch
 }
 
 #[cfg(test)]
@@ -276,12 +276,10 @@ mod tests {
     }
 
     #[test]
-    fn click_routes_to_sketch_in_sketch_mode_without_tool() {
-        // Regression: the gate used to require tool != None, which made
-        // selection unreachable.
-        assert!(click_routes_to_sketch(Mode::Sketch, Tool::None, false));
-        assert!(!click_routes_to_sketch(Mode::Sketch, Tool::None, true));
-        assert!(!click_routes_to_sketch(Mode::Orbit, Tool::None, false));
+    fn click_routes_to_sketch_in_sketch_mode() {
+        // Mode decides routing; widget arbitration is egui's (response).
+        assert!(click_routes_to_sketch(Mode::Sketch));
+        assert!(!click_routes_to_sketch(Mode::Orbit));
     }
 }
 
@@ -410,17 +408,17 @@ impl eframe::App for ViewApp {
             }
         }
 
+        // Viewport click surface: allocated FIRST so toolbar buttons, menus
+        // and windows (drawn later, on top) keep their own clicks. This is
+        // the only reliable click arbitration in egui — raw pointer state
+        // cannot tell widget clicks from viewport clicks.
         let rect = ui.max_rect();
+        let viewport = ui.allocate_rect(rect, egui::Sense::click());
 
         // Camera input: orbit/pan/zoom in 3D mode; zoom/pan only in sketch mode.
         let mut orbit = (0.0, 0.0);
         let mut pan = (0.0, 0.0);
         let mut zoom = 1.0f32;
-        let mut clicked: Option<egui::Pos2> = None;
-        // NOTE: capture egui-level state BEFORE the input() closure — egui's
-        // locks are non-reentrant, and calling ctx methods inside input()
-        // deadlocks (epaint RwLock debug panic).
-        let over_ui = ui.ctx().is_pointer_over_egui();
         ui.ctx().input(|i| {
             let p = &i.pointer;
             if self.mode == Mode::Orbit {
@@ -433,31 +431,22 @@ impl eframe::App for ViewApp {
                 }
             }
             zoom = (1.0f32 - i.smooth_scroll_delta().y * 0.0015).max(1e-3);
-            if p.primary_clicked()
-                && p.interact_pos().map(|pos| rect.contains(pos)).unwrap_or(false)
-            {
-                // Route the decision through the tested gate: with a tool
-                // active it draws; with no tool it selects.
-                if click_routes_to_sketch(self.mode, self.tool, over_ui) {
-                    clicked = Some(p.interact_pos().unwrap());
-                }
-            }
         });
         self.camera.orbit(orbit.0, orbit.1);
         self.camera.pan(pan.0 * 0.002, pan.1 * 0.002);
         self.camera.zoom(zoom);
 
-        if let Some(screen_pos) = clicked {
-            // Don't draw through UI surfaces (toolbar, dimension window).
-            if !ui.ctx().is_pointer_over_egui() {
-                let ndc = glam::Vec2::new(
-                    2.0 * (screen_pos.x - rect.left()) / rect.width() - 1.0,
-                    1.0 - 2.0 * (screen_pos.y - rect.top()) / rect.height(),
-                );
-                let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
-                if let Some(plane_pos) = ray_plane_z0(origin, dir) {
-                    self.sketch_click((plane_pos.x as f64, plane_pos.y as f64));
-                }
+        if viewport.clicked()
+            && click_routes_to_sketch(self.mode)
+            && let Some(screen_pos) = viewport.hover_pos()
+        {
+            let ndc = glam::Vec2::new(
+                2.0 * (screen_pos.x - rect.left()) / rect.width() - 1.0,
+                1.0 - 2.0 * (screen_pos.y - rect.top()) / rect.height(),
+            );
+            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
+            if let Some(plane_pos) = ray_plane_z0(origin, dir) {
+                self.sketch_click((plane_pos.x as f64, plane_pos.y as f64));
             }
         }
 
