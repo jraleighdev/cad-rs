@@ -1,4 +1,4 @@
-use glam::{Mat4, Vec2, Vec3, Vec4, camera::rh};
+use glam::{Mat4, Vec3, Vec4, camera::rh};
 
 pub const MIN_ZOOM_RADIUS: f32 = 0.5;
 pub const MAX_ZOOM_RADIUS: f32 = 2000.0;
@@ -10,6 +10,8 @@ pub struct Camera {
     pub radius: f32,
     pub yaw: f32,
     pub pitch: f32,
+    /// Screen-up direction; +Y except when the view direction is ±Y.
+    pub up: Vec3,
 }
 
 impl Default for Camera {
@@ -19,6 +21,7 @@ impl Default for Camera {
             radius: 150.0,
             yaw: -45.0_f32.to_radians(),
             pitch: 35.0_f32.to_radians(),
+            up: Vec3::Y,
         }
     }
 }
@@ -34,7 +37,7 @@ impl Camera {
     }
 
     pub fn view(&self) -> Mat4 {
-        rh::view::look_at_mat4(self.orbit_position(), self.target, Vec3::Y)
+        rh::view::look_at_mat4(self.orbit_position(), self.target, self.up)
     }
 
     pub fn projection(&self, aspect: f32) -> Mat4 {
@@ -75,17 +78,26 @@ impl Camera {
     }
 }
 
-/// Intersect a ray with the z = 0 plane (the XY workplane); returns (x, y) mm.
-pub fn ray_plane_z0(origin: Vec3, dir: Vec3) -> Option<Vec2> {
-    if dir.z.abs() < 1e-9 {
+/// Intersect a ray with a sketch plane through the origin; returns the hit
+/// in the plane's own (u, v) coordinates.
+pub fn ray_plane_uv(origin: Vec3, dir: Vec3, plane: model::Plane) -> Option<(f64, f64)> {
+    let n = {
+        let nn = plane.normal();
+        Vec3::new(nn[0] as f32, nn[1] as f32, nn[2] as f32)
+    };
+    let denom = dir.dot(n);
+    if denom.abs() < 1e-9 {
         return None;
     }
-    let t = -origin.z / dir.z;
+    let t = -origin.dot(n) / denom;
     if !t.is_finite() {
         return None;
     }
     let hit = origin + dir * t;
-    Some(Vec2::new(hit.x, hit.y))
+    let (bu, bv) = plane.basis();
+    let bu = Vec3::new(bu[0] as f32, bu[1] as f32, bu[2] as f32);
+    let bv = Vec3::new(bv[0] as f32, bv[1] as f32, bv[2] as f32);
+    Some((hit.dot(bu) as f64, hit.dot(bv) as f64))
 }
 
 #[cfg(test)]
@@ -132,7 +144,8 @@ mod tests {
         cam.yaw = 90.0_f32.to_radians();
         cam.pitch = 0.0;
         let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
-        let hit = ray_plane_z0(origin, dir).expect("ray should hit plane");
+        let hit = ray_plane_uv(origin, dir, model::Plane::XY).expect("ray should hit plane");
+        let hit = glam::Vec2::new(hit.0 as f32, hit.1 as f32);
         assert!(hit.abs_diff_eq(glam::Vec2::ZERO, 1e-2), "got {hit:?}");
     }
 
@@ -145,11 +158,13 @@ mod tests {
         for sx in [-1.0, 1.0] {
             for sy in [-1.0, 1.0] {
                 let (origin, dir) = cam.view_ray(glam::Vec2::new(sx, sy), 1.0);
-                let hit = ray_plane_z0(origin, dir).expect("ray should hit plane");
+                let hit = ray_plane_uv(origin, dir, model::Plane::XY).expect("ray should hit plane");
+        let hit = glam::Vec2::new(hit.0 as f32, hit.1 as f32);
                 // Corner rays must land symmetric across both axes.
                 assert!(hit.x.abs() > 1.0 && hit.y.abs() > 1.0, "got {hit:?}");
                 let (o2, d2) = cam.view_ray(glam::Vec2::new(-sx, -sy), 1.0);
-                let mirrored = ray_plane_z0(o2, d2).unwrap();
+                let mirrored = ray_plane_uv(o2, d2, model::Plane::XY).unwrap();
+                let mirrored = glam::Vec2::new(mirrored.0 as f32, mirrored.1 as f32);
                 let neg = -mirrored;
                 assert!(
                     (hit.x + mirrored.x).abs() < 1e-2 && (hit.y + mirrored.y).abs() < 1e-2,
@@ -167,6 +182,37 @@ mod tests {
         cam.yaw = 0.0;
         cam.target = Vec3::new(0.0, 100.0, 0.0);
         let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
-        assert!(ray_plane_z0(origin, dir).is_none());
+        assert!(ray_plane_uv(origin, dir, model::Plane::XY).is_none());
+    }
+
+    #[test]
+    fn unproject_yz_plane_center_and_corners() {
+        // Sketch camera for YZ sits on +X looking at the origin; up stays Y.
+        let mut cam = Camera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
+        let (u, v) = ray_plane_uv(origin, dir, model::Plane::YZ).expect("ray should hit YZ");
+        assert!(u.abs() < 1e-2 && v.abs() < 1e-2, "center hit {u},{v}");
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                let (o, d) = cam.view_ray(glam::Vec2::new(sx, sy), 1.0);
+                let hit = ray_plane_uv(o, d, model::Plane::YZ).expect("corner hit");
+                assert!(hit.0.abs() > 1.0 && hit.1.abs() > 1.0, "{hit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unproject_xz_plane_center() {
+        // XZ is viewed along its ±Y normal; the camera needs a non-Y up.
+        let mut cam = Camera::default();
+        cam.target = Vec3::ZERO;
+        cam.up = Vec3::Z;
+        cam.pitch = 89.0_f32.to_radians(); // nearly straight down −Y
+        let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
+        let (u, v) = ray_plane_uv(origin, dir, model::Plane::XZ).expect("ray should hit XZ");
+        assert!(u.abs() < 2.0 && v.abs() < 2.0, "center hit {u},{v}");
     }
 }

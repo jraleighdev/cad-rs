@@ -1,7 +1,7 @@
 mod camera;
 mod viewport;
 
-use camera::{ray_plane_z0, Camera};
+use camera::{ray_plane_uv, Camera};
 use eframe::egui;
 
 fn main() -> eframe::Result {
@@ -68,11 +68,44 @@ impl ViewApp {
         self.tool = Tool::None;
         self.sketch_last_point = None;
         self.sketch_dirty = true;
-        // Sketch camera: on the +Z axis, looking along the plane normal.
+        self.snap_camera_to_plane();
+    }
+
+    /// Switch the sketch plane: fresh sketch on it, camera snapped onto its
+    /// normal axis.
+    fn select_plane(&mut self, plane: model::Plane) {
+        self.sketch = model::Sketch::on_plane(plane);
+        self.tool = Tool::None;
+        self.sketch_last_point = None;
+        self.selected = None;
+        self.last_status = None;
+        self.sketch_dirty = true;
+        self.snap_camera_to_plane();
+    }
+
+    /// Put the camera on the sketch plane's normal axis, looking at the
+    /// origin along it. XZ is viewed from +Y (the plane's ±Y normal is the
+    /// same plane seen from either side), so the up vector must leave +Y.
+    fn snap_camera_to_plane(&mut self) {
         self.camera.target = glam::Vec3::ZERO;
-        self.camera.yaw = 90.0_f32.to_radians();
-        self.camera.pitch = 0.0;
         self.camera.radius = 150.0;
+        match self.sketch.plane {
+            model::Plane::XY => {
+                self.camera.yaw = 90.0_f32.to_radians();
+                self.camera.pitch = 0.0;
+                self.camera.up = glam::Vec3::Y;
+            }
+            model::Plane::YZ => {
+                self.camera.yaw = 0.0;
+                self.camera.pitch = 0.0;
+                self.camera.up = glam::Vec3::Y;
+            }
+            model::Plane::XZ => {
+                self.camera.yaw = 0.0;
+                self.camera.pitch = 89.0_f32.to_radians();
+                self.camera.up = glam::Vec3::Z;
+            }
+        }
     }
 
     /// Convert the solved sketch to world-space overlay segments (z=0 plane).
@@ -86,11 +119,12 @@ impl ViewApp {
         // unconnected point is visible.
         for p in &self.sketch.points {
             let (x, y) = self.sketch.point_pos(p.id);
-            let (x, y) = (x as f32, y as f32);
+            let w = self.sketch.plane.to_world(x, y);
+            let (x, y, z) = (w[0] as f32, w[1] as f32, w[2] as f32);
             const M: f32 = 2.0; // marker arm, mm
             for (dx, dy) in [(-M, -M), (M, -M), (M, M), (-M, M)] {
-                segs.push([x + dx, y + dy, 0.0]);
-                segs.push([x, y, 0.0]);
+                segs.push([x + dx, y + dy, z]);
+                segs.push([x, y, z]);
             }
         }
 
@@ -103,32 +137,36 @@ impl ViewApp {
             let dest = if is_selected { &mut highlighted } else { &mut segs };
             match *e {
                 model::SketchEntity::Line { p1, p2, .. } => {
-                    let (ax, ay) = self.sketch.point_pos(p1);
-                    let (bx, by) = self.sketch.point_pos(p2);
-                    dest.push([ax as f32, ay as f32, 0.0]);
-                    dest.push([bx as f32, by as f32, 0.0]);
+                    let (au, av) = self.sketch.point_pos(p1);
+                    let (bu, bv) = self.sketch.point_pos(p2);
+                    let wa = self.sketch.plane.to_world(au, av);
+                    let wb = self.sketch.plane.to_world(bu, bv);
+                    dest.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                    dest.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
                 }
                 model::SketchEntity::Circle { id, .. } => {
-                    let ((cx, cy), r) = self.sketch.circle_center_radius(id);
-                    Self::push_circle(dest, cx, cy, r);
+                    let ((cu, cv), r) = self.sketch.circle_center_radius(id);
+                    Self::push_plane_circle(dest, &self.sketch.plane, cu, cv, r);
                 }
             }
         }
 
         // Rubber-band preview while a tool is chaining from a placed point.
-        if let Some((cx, cy)) = cursor
+        if let Some((cu, cv)) = cursor
             && let Some(p) = self.sketch_last_point
         {
-            let (px, py) = self.sketch.point_pos(p);
+            let (pu, pv) = self.sketch.point_pos(p);
             match self.tool {
                 Tool::Line => {
-                    segs.push([px as f32, py as f32, 0.0]);
-                    segs.push([cx as f32, cy as f32, 0.0]);
+                    let wa = self.sketch.plane.to_world(pu, pv);
+                    let wb = self.sketch.plane.to_world(cu, cv);
+                    segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                    segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
                 }
                 Tool::Circle => {
-                    let r = ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
+                    let r = ((cu - pu).powi(2) + (cv - pv).powi(2)).sqrt();
                     if r > 0.0 {
-                        Self::push_circle(&mut segs, px, py, r);
+                        Self::push_plane_circle(&mut segs, &self.sketch.plane, pu, pv, r);
                     }
                 }
                 Tool::None => {}
@@ -138,13 +176,21 @@ impl ViewApp {
         OverlayGeometry { normal: segs, highlighted }
     }
 
-    fn push_circle(segs: &mut Vec<[f32; 3]>, cx: f64, cy: f64, r: f64) {
+    fn push_plane_circle(
+        segs: &mut Vec<[f32; 3]>,
+        plane: &model::Plane,
+        cu: f64,
+        cv: f64,
+        r: f64,
+    ) {
         const N: usize = 32;
         for i in 0..N {
             let a0 = (i as f64) * std::f64::consts::TAU / N as f64;
             let a1 = ((i + 1) as f64) * std::f64::consts::TAU / N as f64;
-            segs.push([(cx + r * a0.cos()) as f32, (cy + r * a0.sin()) as f32, 0.0]);
-            segs.push([(cx + r * a1.cos()) as f32, (cy + r * a1.sin()) as f32, 0.0]);
+            let w0 = plane.to_world(cu + r * a0.cos(), cv + r * a0.sin());
+            let w1 = plane.to_world(cu + r * a1.cos(), cv + r * a1.sin());
+            segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+            segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
         }
     }
 
@@ -453,6 +499,19 @@ mod tests {
         assert_eq!(app.sketch_last_point, None);
     }
 
+    #[test]
+    fn select_plane_resets_sketch_and_snaps_camera() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.sketch.add_point(0.0, 0.0);
+        app.select_plane(model::Plane::YZ);
+        assert_eq!(app.sketch.plane, model::Plane::YZ);
+        assert_eq!(app.sketch.points.len(), 0, "switching plane starts a fresh sketch");
+        // Camera on +X: eye ≈ (radius, 0, 0).
+        let eye = app.camera.orbit_position();
+        assert!(eye.x > 100.0 && eye.y.abs() < 1.0 && eye.z.abs() < 1.0, "eye {eye:?}");
+    }
+
     // Real-click reproduction through a headless eframe harness: entering
     // sketch mode and clicking with the Line tool MUST create a line.
     // Skipped unless E2E=1: needs a GPU adapter (wgpu headless).
@@ -537,6 +596,18 @@ impl eframe::App for ViewApp {
                     self.tool = Tool::Circle;
                     self.sketch_last_point = None;
                     self.selected = None;
+                }
+                ui.separator();
+                ui.label("plane");
+                for (label, plane) in [
+                    ("XY", model::Plane::XY),
+                    ("YZ", model::Plane::YZ),
+                    ("XZ", model::Plane::XZ),
+                ] {
+                    let selected = self.sketch.plane == plane;
+                    if ui.add(egui::Button::new(label).selected(selected)).clicked() {
+                        self.select_plane(plane);
+                    }
                 }
                 if ui.button("Clear").clicked() {
                     self.sketch = model::Sketch::new();
@@ -680,7 +751,7 @@ impl eframe::App for ViewApp {
                 1.0 - 2.0 * (hover.y - rect.top()) / rect.height(),
             );
             let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
-            cursor_plane = ray_plane_z0(origin, dir).map(|p| (p.x as f64, p.y as f64));
+            cursor_plane = ray_plane_uv(origin, dir, self.sketch.plane);
         }
 
         if viewport.clicked()
@@ -692,8 +763,8 @@ impl eframe::App for ViewApp {
                 1.0 - 2.0 * (screen_pos.y - rect.top()) / rect.height(),
             );
             let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
-            if let Some(plane_pos) = ray_plane_z0(origin, dir) {
-                self.sketch_click((plane_pos.x as f64, plane_pos.y as f64));
+            if let Some(plane_pos) = ray_plane_uv(origin, dir, self.sketch.plane) {
+                self.sketch_click(plane_pos);
             }
         }
 
