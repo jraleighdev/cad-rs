@@ -7,6 +7,63 @@ use wgpu::util::DeviceExt;
 
 /// Everything GPU-side for the 3D viewport. Lives in egui_wgpu's
 /// `CallbackResources`, accessed from prepare/paint and from the UI thread.
+/// Shared constructor for the three line-list pipelines (edges, sketch,
+/// highlight): same vertex layout, different fragment color and depth rule.
+#[allow(clippy::too_many_arguments)]
+fn make_line_pipeline(
+    device: &wgpu::Device,
+    render_state: &egui_wgpu::RenderState,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    depth_format: wgpu::TextureFormat,
+    label: &str,
+    fragment_entry: &str,
+    depth_compare: wgpu::CompareFunction,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_line"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 12,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(fragment_entry),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: render_state.target_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(depth_compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 pub struct ViewportState {
     mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
@@ -22,6 +79,9 @@ pub struct ViewportState {
     grid_count: u32,
     sketch_vb: wgpu::Buffer,
     sketch_count: u32,
+    highlight_pipeline: wgpu::RenderPipeline,
+    highlight_vb: wgpu::Buffer,
+    highlight_count: u32,
     uploaded_version: u64,
 }
 
@@ -54,6 +114,22 @@ impl ViewportState {
             label: Some("viewport layout"),
             bind_group_layouts: &[Some(&uniform_buffer_layout)],
             immediate_size: 0,
+        });
+
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view_proj uniform"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uniform bind group"),
+            layout: &uniform_buffer_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
         });
 
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -103,107 +179,35 @@ impl ViewportState {
             cache: None,
         });
 
-        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("line pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_line"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 12,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x3,
-                        offset: 0,
-                        shader_location: 0,
-                    }],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_line"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: render_state.target_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let line_pipeline = make_line_pipeline(device,
+            render_state,
+            &shader,
+            &pipeline_layout,
+            depth_format,
+            "line pipeline",
+            "fs_line",
+            wgpu::CompareFunction::LessEqual,
+        );
 
-        let sketch_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sketch pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_line"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 12,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x3,
-                        offset: 0,
-                        shader_location: 0,
-                    }],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_sketch"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: render_state.target_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let sketch_pipeline = make_line_pipeline(device,
+            render_state,
+            &shader,
+            &pipeline_layout,
+            depth_format,
+            "sketch pipeline",
+            "fs_sketch",
+            wgpu::CompareFunction::Always,
+        );
 
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("view_proj uniform"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("uniform bind group"),
-            layout: &uniform_buffer_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
-        });
+        let highlight_pipeline = make_line_pipeline(device,
+            render_state,
+            &shader,
+            &pipeline_layout,
+            depth_format,
+            "highlight pipeline",
+            "fs_highlight",
+            wgpu::CompareFunction::Always,
+        );
 
         // 1 mm ground grid, ±100 mm.
         let mut grid: Vec<[f32; 3]> = Vec::new();
@@ -230,6 +234,7 @@ impl ViewportState {
             mesh_pipeline,
             line_pipeline,
             sketch_pipeline,
+            highlight_pipeline,
             bind_group,
             uniform,
             mesh_vb: empty.clone(),
@@ -239,8 +244,10 @@ impl ViewportState {
             edge_count: 0,
             grid_vb,
             grid_count: grid.len() as u32,
-            sketch_vb: empty,
+            sketch_vb: empty.clone(),
             sketch_count: 0,
+            highlight_vb: empty,
+            highlight_count: 0,
             uploaded_version: 0,
         }
     }
@@ -297,6 +304,15 @@ impl ViewportState {
             usage: wgpu::BufferUsages::VERTEX,
         });
         self.sketch_count = segments.len() as u32;
+    }
+
+    fn upload_highlight(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
+        self.highlight_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("highlight vb"),
+            contents: bytemuck::cast_slice(segments),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.highlight_count = segments.len() as u32;
     }
 }
 
@@ -363,6 +379,11 @@ impl CallbackTrait for PaintJob {
             render_pass.set_vertex_buffer(0, state.sketch_vb.slice(..));
             render_pass.draw(0..state.sketch_count, 0..1);
         }
+        if state.highlight_count > 0 {
+            render_pass.set_pipeline(&state.highlight_pipeline);
+            render_pass.set_vertex_buffer(0, state.highlight_vb.slice(..));
+            render_pass.draw(0..state.highlight_count, 0..1);
+        }
     }
 }
 
@@ -415,6 +436,11 @@ fn fs_line(_in: LineOut) -> @location(0) vec4<f32> {
 fn fs_sketch(_in: LineOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.15, 0.85, 0.95, 1.0);
 }
+
+@fragment
+fn fs_highlight(_in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.65, 0.1, 1.0);
+}
 "#;
 
 /// Owns the GPU viewport and draws it inside a central panel each frame.
@@ -425,6 +451,7 @@ pub struct Viewport {
     pending_edges: Option<Arc<Vec<[f32; 3]>>>,
     pending_version: u64,
     pending_sketch: Option<Arc<Vec<[f32; 3]>>>,
+    pending_highlight: Option<Arc<Vec<[f32; 3]>>>,
     sketch_version: u64,
     /// Whether GPU state has been registered with the egui_wgpu renderer.
     ready: bool,
@@ -444,9 +471,11 @@ impl Viewport {
         self.ready = true;
     }
 
-    /// Swap in a new sketch overlay (world-space line-list segments).
-    pub fn set_sketch(&mut self, segments: Vec<[f32; 3]>) {
-        self.pending_sketch = Some(Arc::new(segments));
+    /// Swap in a new sketch overlay: normal and highlighted (selected)
+    /// world-space line-list segments.
+    pub fn set_sketch(&mut self, normal: Vec<[f32; 3]>, highlighted: Vec<[f32; 3]>) {
+        self.pending_sketch = Some(Arc::new(normal));
+        self.pending_highlight = Some(Arc::new(highlighted));
         self.sketch_version += 1;
     }
 
@@ -484,6 +513,9 @@ impl Viewport {
             }
             if let Some(sk) = self.pending_sketch.take() {
                 state.upload_sketch(&render_state.device, &sk);
+            }
+            if let Some(hl) = self.pending_highlight.take() {
+                state.upload_highlight(&render_state.device, &hl);
             }
         }
         let view_proj = (camera.projection(rect.aspect_ratio()) * camera.view()).to_cols_array_2d();

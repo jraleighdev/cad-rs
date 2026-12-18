@@ -26,6 +26,14 @@ pub enum SketchEntity {
     Circle { id: u32, center: u32, radius_param: u32, dist_entity: u32 },
 }
 
+impl SketchEntity {
+    pub fn id(&self) -> u32 {
+        match self {
+            SketchEntity::Line { id, .. } | SketchEntity::Circle { id, .. } => *id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SketchConstraint {
     Coincident { a: u32, b: u32 },

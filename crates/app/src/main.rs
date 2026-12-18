@@ -78,8 +78,9 @@ impl ViewApp {
     /// Convert the solved sketch to world-space overlay segments (z=0 plane).
     /// `cursor`: current pointer position on the plane, for rubber-band
     /// previews while a tool is active.
-    fn sketch_segments(&self, cursor: Option<(f64, f64)>) -> Vec<[f32; 3]> {
+    fn sketch_segments(&self, cursor: Option<(f64, f64)>) -> OverlayGeometry {
         let mut segs = Vec::new();
+        let mut highlighted: Vec<[f32; 3]> = Vec::new();
 
         // Point markers: a small cross per sketch point, so a placed but
         // unconnected point is visible.
@@ -94,16 +95,22 @@ impl ViewApp {
         }
 
         for e in &self.sketch.entities {
+            let is_selected = match (&self.selected, e) {
+                (Some(Selection::Line(id)), model::SketchEntity::Line { id: i, .. })
+                | (Some(Selection::Circle(id)), model::SketchEntity::Circle { id: i, .. }) => *id == *i,
+                _ => false,
+            };
+            let dest = if is_selected { &mut highlighted } else { &mut segs };
             match *e {
                 model::SketchEntity::Line { p1, p2, .. } => {
                     let (ax, ay) = self.sketch.point_pos(p1);
                     let (bx, by) = self.sketch.point_pos(p2);
-                    segs.push([ax as f32, ay as f32, 0.0]);
-                    segs.push([bx as f32, by as f32, 0.0]);
+                    dest.push([ax as f32, ay as f32, 0.0]);
+                    dest.push([bx as f32, by as f32, 0.0]);
                 }
                 model::SketchEntity::Circle { id, .. } => {
                     let ((cx, cy), r) = self.sketch.circle_center_radius(id);
-                    Self::push_circle(&mut segs, cx, cy, r);
+                    Self::push_circle(dest, cx, cy, r);
                 }
             }
         }
@@ -128,7 +135,7 @@ impl ViewApp {
             }
         }
 
-        segs
+        OverlayGeometry { normal: segs, highlighted }
     }
 
     fn push_circle(segs: &mut Vec<[f32; 3]>, cx: f64, cy: f64, r: f64) {
@@ -266,6 +273,13 @@ impl ViewApp {
     }
 }
 
+/// Overlay geometry split by render color: normal sketch lines and the
+/// highlighted (selected) subset.
+struct OverlayGeometry {
+    normal: Vec<[f32; 3]>,
+    highlighted: Vec<[f32; 3]>,
+}
+
 /// Distance from a point to a segment in the plane.
 fn dist_point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     let abx = bx - ax;
@@ -329,10 +343,14 @@ mod tests {
         app.sketch.add_point(10.0, 10.0);
         let segs = app.sketch_segments(None);
         // A point marker is a small cross: 4 segments around the point.
-        assert!(!segs.is_empty(), "point marker segments missing");
-        assert!(segs.len() >= 8, "expected >= 8 positions for a cross marker, got {}", segs.len());
+        assert!(!segs.normal.is_empty(), "point marker segments missing");
+        assert!(
+            segs.normal.len() >= 8,
+            "expected >= 8 positions for a cross marker, got {}",
+            segs.normal.len()
+        );
         // All marker geometry is near the point (within 3mm).
-        assert!(segs.iter().all(|p| {
+        assert!(segs.normal.iter().all(|p| {
             let dx = p[0] as f64 - 10.0;
             let dy = p[1] as f64 - 10.0;
             dx * dx + dy * dy < 9.0
@@ -349,13 +367,37 @@ mod tests {
         // Cursor at (30, 0): one extra segment from (0,0) to (30,0).
         let segs = app.sketch_segments(Some((30.0, 0.0)));
         assert!(
-            segs.windows(2).any(|w| w[0] == [0.0, 0.0, 0.0] && w[1] == [30.0, 0.0, 0.0]),
-            "rubber-band segment missing in {segs:?}"
+            segs.normal.windows(2).any(|w| w[0] == [0.0, 0.0, 0.0] && w[1] == [30.0, 0.0, 0.0]),
+            "rubber-band segment missing in {:?}",
+            segs.normal
         );
         // No cursor → no rubber band.
         let base = app.sketch_segments(None);
         assert!(
-            !base.windows(2).any(|w| w[0] == [0.0, 0.0, 0.0] && w[1] == [30.0, 0.0, 0.0])
+            !base.normal.windows(2).any(|w| w[0] == [0.0, 0.0, 0.0] && w[1] == [30.0, 0.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn selected_entity_goes_to_highlight_channel() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.tool = Tool::None;
+        // Select the line: its segment moves to the highlight channel.
+        app.sketch_click((25.0, 0.0));
+        assert_eq!(app.selected, Some(Selection::Line(line)));
+        let geo = app.sketch_segments(None);
+        assert!(
+            !geo.normal.windows(2).any(|w| w[0] == [0.0, 0.0, 0.0] && w[1] == [50.0, 0.0, 0.0]),
+            "selected line must NOT be in the normal channel"
+        );
+        // Highlight channel has the same segment (selected overlay).
+        assert!(
+            geo.highlighted.windows(2).any(|w| w[0] == [0.0, 0.0, 0.0] && w[1] == [50.0, 0.0, 0.0]),
+            "selected line missing from highlight channel"
         );
     }
 
@@ -370,9 +412,23 @@ mod tests {
         // on the 10mm circle.
         let segs = app.sketch_segments(Some((10.0, 0.0)));
         let on_circle = segs
+            .normal
             .iter()
             .any(|p| ((p[0] as f64 - 10.0f64).powi(2) + (p[1] as f64).powi(2)).sqrt() < 1.0);
         assert!(on_circle, "no preview circle position at radius 10");
+    }
+
+    #[test]
+    fn click_empty_space_clears_selection() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.sketch.add_line(a, b);
+        app.selected = Some(Selection::Line(app.sketch.entities[0].id()));
+        // Click far from the line (line is on y=0).
+        app.sketch_click((25.0, 30.0));
+        assert_eq!(app.selected, None);
     }
 
     #[test]
@@ -452,7 +508,7 @@ impl eframe::App for ViewApp {
                 Mode::Orbit => "Sketch",
                 Mode::Sketch => "3D",
             };
-            if ui.button(mode_label).clicked() {
+            if ui.add(egui::Button::new(mode_label).selected(self.mode == Mode::Sketch)).clicked() {
                 match self.mode {
                     Mode::Orbit => self.enter_sketch(),
                     Mode::Sketch => self.mode = Mode::Orbit,
@@ -460,12 +516,14 @@ impl eframe::App for ViewApp {
             }
             if self.mode == Mode::Sketch {
                 ui.separator();
-                if ui.button("Line").clicked() {
+                let line_btn = egui::Button::new("Line").selected(self.tool == Tool::Line);
+                if ui.add(line_btn).clicked() {
                     self.tool = Tool::Line;
                     self.sketch_last_point = None;
                     self.selected = None;
                 }
-                if ui.button("Circle").clicked() {
+                let circle_btn = egui::Button::new("Circle").selected(self.tool == Tool::Circle);
+                if ui.add(circle_btn).clicked() {
                     self.tool = Tool::Circle;
                     self.sketch_last_point = None;
                     self.selected = None;
@@ -621,7 +679,8 @@ impl eframe::App for ViewApp {
         if self.sketch_dirty
             || (self.tool != Tool::None && self.sketch_last_point.is_some())
         {
-            self.viewport.set_sketch(self.sketch_segments(cursor_plane));
+            let geo = self.sketch_segments(cursor_plane);
+            self.viewport.set_sketch(geo.normal, geo.highlighted);
             self.sketch_dirty = false;
         }
 
