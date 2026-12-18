@@ -200,6 +200,7 @@ dependencies = [
  "eframe",
  "glam",
  "kernel",
+ "model",
  "rfd",
 ]
 

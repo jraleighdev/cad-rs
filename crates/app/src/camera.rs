@@ -59,9 +59,10 @@ impl Camera {
         self.radius = (self.radius * factor).clamp(MIN_ZOOM_RADIUS, MAX_ZOOM_RADIUS);
     }
 
-    /// A view ray through the given NDC point: (origin, normalized direction).
-    pub fn view_ray(&self, ndc: glam::Vec2) -> (Vec3, Vec3) {
-        let vp = self.projection(1.0) * self.view();
+    /// A view ray through the given NDC point at the given aspect ratio:
+    /// (origin, normalized direction).
+    pub fn view_ray(&self, ndc: glam::Vec2, aspect: f32) -> (Vec3, Vec3) {
+        let vp = self.projection(aspect) * self.view();
         let inv = vp.inverse();
         let unproj = |ndc: Vec3| {
             let clip = Vec4::new(ndc.x, ndc.y, ndc.z, 1.0);
@@ -130,7 +131,7 @@ mod tests {
         cam.target = Vec3::ZERO;
         cam.yaw = 90.0_f32.to_radians();
         cam.pitch = 0.0;
-        let (origin, dir) = cam.view_ray(glam::Vec2::ZERO);
+        let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
         let hit = ray_plane_z0(origin, dir).expect("ray should hit plane");
         assert!(hit.abs_diff_eq(glam::Vec2::ZERO, 1e-2), "got {hit:?}");
     }
@@ -143,11 +144,11 @@ mod tests {
         cam.pitch = 0.0;
         for sx in [-1.0, 1.0] {
             for sy in [-1.0, 1.0] {
-                let (origin, dir) = cam.view_ray(glam::Vec2::new(sx, sy));
+                let (origin, dir) = cam.view_ray(glam::Vec2::new(sx, sy), 1.0);
                 let hit = ray_plane_z0(origin, dir).expect("ray should hit plane");
                 // Corner rays must land symmetric across both axes.
                 assert!(hit.x.abs() > 1.0 && hit.y.abs() > 1.0, "got {hit:?}");
-                let (o2, d2) = cam.view_ray(glam::Vec2::new(-sx, -sy));
+                let (o2, d2) = cam.view_ray(glam::Vec2::new(-sx, -sy), 1.0);
                 let mirrored = ray_plane_z0(o2, d2).unwrap();
                 let neg = -mirrored;
                 assert!(
@@ -165,7 +166,7 @@ mod tests {
         cam.pitch = 0.0;
         cam.yaw = 0.0;
         cam.target = Vec3::new(0.0, 100.0, 0.0);
-        let (origin, dir) = cam.view_ray(glam::Vec2::ZERO);
+        let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
         assert!(ray_plane_z0(origin, dir).is_none());
     }
 }

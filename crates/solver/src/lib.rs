@@ -185,7 +185,7 @@ impl System {
         center: u32,
         normal: u32,
         distance_entity: u32,
-        radius_param: u32,
+        _radius_param: u32,
     ) {
         // slvs.h Slvs_MakeCircle: point[0] = center, normal = normal entity,
         // distance = DISTANCE entity wrapping the radius param.

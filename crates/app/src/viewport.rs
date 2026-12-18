@@ -10,6 +10,7 @@ use wgpu::util::DeviceExt;
 pub struct ViewportState {
     mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    sketch_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
     mesh_vb: wgpu::Buffer,
@@ -19,6 +20,8 @@ pub struct ViewportState {
     edge_count: u32,
     grid_vb: wgpu::Buffer,
     grid_count: u32,
+    sketch_vb: wgpu::Buffer,
+    sketch_count: u32,
     uploaded_version: u64,
 }
 
@@ -143,6 +146,49 @@ impl ViewportState {
             cache: None,
         });
 
+        let sketch_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sketch pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_line"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 0,
+                    }],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sketch"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: render_state.target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("view_proj uniform"),
             size: 64,
@@ -183,15 +229,18 @@ impl ViewportState {
         Self {
             mesh_pipeline,
             line_pipeline,
+            sketch_pipeline,
             bind_group,
             uniform,
             mesh_vb: empty.clone(),
             mesh_ib: empty.clone(),
             mesh_index_count: 0,
-            edge_vb: empty,
+            edge_vb: empty.clone(),
             edge_count: 0,
             grid_vb,
             grid_count: grid.len() as u32,
+            sketch_vb: empty,
+            sketch_count: 0,
             uploaded_version: 0,
         }
     }
@@ -240,6 +289,15 @@ impl ViewportState {
         }
         self.uploaded_version = version;
     }
+
+    fn upload_sketch(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
+        self.sketch_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sketch vb"),
+            contents: bytemuck::cast_slice(segments),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.sketch_count = segments.len() as u32;
+    }
 }
 
 #[repr(C)]
@@ -251,6 +309,7 @@ struct Uniforms {
 /// Per-frame draw call: immutable snapshot the render thread can read.
 struct PaintJob {
     view_proj: [[f32; 4]; 4],
+    draw_solid: bool,
 }
 
 impl CallbackTrait for PaintJob {
@@ -285,13 +344,13 @@ impl CallbackTrait for PaintJob {
         };
         render_pass.set_bind_group(0, &state.bind_group, &[]);
 
-        if state.mesh_index_count > 0 {
+        if state.mesh_index_count > 0 && self.draw_solid {
             render_pass.set_pipeline(&state.mesh_pipeline);
             render_pass.set_vertex_buffer(0, state.mesh_vb.slice(..));
             render_pass.set_index_buffer(state.mesh_ib.slice(..), wgpu::IndexFormat::Uint32);
             render_pass.draw_indexed(0..state.mesh_index_count, 0, 0..1);
         }
-        if state.edge_count > 0 {
+        if state.edge_count > 0 && self.draw_solid {
             render_pass.set_pipeline(&state.line_pipeline);
             render_pass.set_vertex_buffer(0, state.edge_vb.slice(..));
             render_pass.draw(0..state.edge_count, 0..1);
@@ -299,6 +358,11 @@ impl CallbackTrait for PaintJob {
         render_pass.set_pipeline(&state.line_pipeline);
         render_pass.set_vertex_buffer(0, state.grid_vb.slice(..));
         render_pass.draw(0..state.grid_count, 0..1);
+        if state.sketch_count > 0 {
+            render_pass.set_pipeline(&state.sketch_pipeline);
+            render_pass.set_vertex_buffer(0, state.sketch_vb.slice(..));
+            render_pass.draw(0..state.sketch_count, 0..1);
+        }
     }
 }
 
@@ -346,6 +410,11 @@ fn vs_line(@location(0) pos: vec3<f32>) -> LineOut {
 fn fs_line(_in: LineOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.25, 0.25, 0.28, 1.0);
 }
+
+@fragment
+fn fs_sketch(_in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.15, 0.85, 0.95, 1.0);
+}
 "#;
 
 /// Owns the GPU viewport and draws it inside a central panel each frame.
@@ -355,6 +424,8 @@ pub struct Viewport {
     pending_mesh: Option<Arc<kernel::Mesh>>,
     pending_edges: Option<Arc<Vec<[f32; 3]>>>,
     pending_version: u64,
+    pending_sketch: Option<Arc<Vec<[f32; 3]>>>,
+    sketch_version: u64,
     /// Whether GPU state has been registered with the egui_wgpu renderer.
     ready: bool,
 }
@@ -373,8 +444,13 @@ impl Viewport {
         self.ready = true;
     }
 
+    /// Swap in a new sketch overlay (world-space line-list segments).
+    pub fn set_sketch(&mut self, segments: Vec<[f32; 3]>) {
+        self.pending_sketch = Some(Arc::new(segments));
+        self.sketch_version += 1;
+    }
+
     /// Swap in a new scene; the next paint uploads it to the GPU.
-    #[allow(dead_code)] // used by Task 5 when the OCCT box arrives
     pub fn set_scene(&mut self, mesh: Option<kernel::Mesh>, edges: Option<Vec<[f32; 3]>>) {
         self.pending_mesh = mesh.map(Arc::new);
         self.pending_edges = edges.map(Arc::new);
@@ -386,6 +462,7 @@ impl Viewport {
         ui: &mut egui::Ui,
         render_state: &egui_wgpu::RenderState,
         camera: &Camera,
+        draw_solid: bool,
     ) {
         let rect = ui.max_rect();
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
@@ -397,15 +474,26 @@ impl Viewport {
             .callback_resources
             .get_mut::<ViewportState>()
         {
-            state.upload_scene(
-                &render_state.device,
-                self.pending_mesh.as_deref(),
-                self.pending_edges.as_deref().map(|v| v.as_slice()),
-                self.pending_version,
-            );
+            if draw_solid {
+                state.upload_scene(
+                    &render_state.device,
+                    self.pending_mesh.as_deref(),
+                    self.pending_edges.as_deref().map(|v| v.as_slice()),
+                    self.pending_version,
+                );
+            }
+            if let Some(sk) = self.pending_sketch.take() {
+                state.upload_sketch(&render_state.device, &sk);
+            }
         }
         let view_proj = (camera.projection(rect.aspect_ratio()) * camera.view()).to_cols_array_2d();
-        let callback = egui_wgpu::Callback::new_paint_callback(rect, PaintJob { view_proj });
+        let callback = egui_wgpu::Callback::new_paint_callback(
+            rect,
+            PaintJob {
+                view_proj,
+                draw_solid,
+            },
+        );
         ui.painter().add(callback);
     }
 }

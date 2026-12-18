@@ -13,3 +13,4 @@ glam = { workspace = true }
 bytemuck = { workspace = true }
 rfd = { workspace = true }
 kernel = { path = "../kernel" }
+model = { path = "../model" }
