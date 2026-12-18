@@ -76,8 +76,23 @@ impl ViewApp {
     }
 
     /// Convert the solved sketch to world-space overlay segments (z=0 plane).
-    fn sketch_segments(&self) -> Vec<[f32; 3]> {
+    /// `cursor`: current pointer position on the plane, for rubber-band
+    /// previews while a tool is active.
+    fn sketch_segments(&self, cursor: Option<(f64, f64)>) -> Vec<[f32; 3]> {
         let mut segs = Vec::new();
+
+        // Point markers: a small cross per sketch point, so a placed but
+        // unconnected point is visible.
+        for p in &self.sketch.points {
+            let (x, y) = self.sketch.point_pos(p.id);
+            let (x, y) = (x as f32, y as f32);
+            const M: f32 = 2.0; // marker arm, mm
+            for (dx, dy) in [(-M, -M), (M, -M), (M, M), (-M, M)] {
+                segs.push([x + dx, y + dy, 0.0]);
+                segs.push([x, y, 0.0]);
+            }
+        }
+
         for e in &self.sketch.entities {
             match *e {
                 model::SketchEntity::Line { p1, p2, .. } => {
@@ -88,25 +103,49 @@ impl ViewApp {
                 }
                 model::SketchEntity::Circle { id, .. } => {
                     let ((cx, cy), r) = self.sketch.circle_center_radius(id);
-                    const N: usize = 32;
-                    for i in 0..N {
-                        let a0 = (i as f64) * std::f64::consts::TAU / N as f64;
-                        let a1 = ((i + 1) as f64) * std::f64::consts::TAU / N as f64;
-                        segs.push([
-                            (cx + r * a0.cos()) as f32,
-                            (cy + r * a0.sin()) as f32,
-                            0.0,
-                        ]);
-                        segs.push([
-                            (cx + r * a1.cos()) as f32,
-                            (cy + r * a1.sin()) as f32,
-                            0.0,
-                        ]);
-                    }
+                    Self::push_circle(&mut segs, cx, cy, r);
                 }
             }
         }
+
+        // Rubber-band preview while a tool is chaining from a placed point.
+        if let Some((cx, cy)) = cursor
+            && let Some(p) = self.sketch_last_point
+        {
+            let (px, py) = self.sketch.point_pos(p);
+            match self.tool {
+                Tool::Line => {
+                    segs.push([px as f32, py as f32, 0.0]);
+                    segs.push([cx as f32, cy as f32, 0.0]);
+                }
+                Tool::Circle => {
+                    let r = ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
+                    if r > 0.0 {
+                        Self::push_circle(&mut segs, px, py, r);
+                    }
+                }
+                Tool::None => {}
+            }
+        }
+
         segs
+    }
+
+    fn push_circle(segs: &mut Vec<[f32; 3]>, cx: f64, cy: f64, r: f64) {
+        const N: usize = 32;
+        for i in 0..N {
+            let a0 = (i as f64) * std::f64::consts::TAU / N as f64;
+            let a1 = ((i + 1) as f64) * std::f64::consts::TAU / N as f64;
+            segs.push([(cx + r * a0.cos()) as f32, (cy + r * a0.sin()) as f32, 0.0]);
+            segs.push([(cx + r * a1.cos()) as f32, (cy + r * a1.sin()) as f32, 0.0]);
+        }
+    }
+
+    /// Clear the active tool and any in-progress chain (Esc / right-click).
+    fn cancel_tool(&mut self) {
+        self.tool = Tool::None;
+        self.sketch_last_point = None;
+        self.selected = None;
     }
 
     /// Handle a primary click in sketch mode at plane coordinates.
@@ -283,6 +322,71 @@ mod tests {
         assert!(!click_routes_to_sketch(Mode::Orbit));
     }
 
+    #[test]
+    fn sketch_overlay_shows_point_markers() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.sketch.add_point(10.0, 10.0);
+        let segs = app.sketch_segments(None);
+        // A point marker is a small cross: 4 segments around the point.
+        assert!(!segs.is_empty(), "point marker segments missing");
+        assert!(segs.len() >= 8, "expected >= 8 positions for a cross marker, got {}", segs.len());
+        // All marker geometry is near the point (within 3mm).
+        assert!(segs.iter().all(|p| {
+            let dx = p[0] as f64 - 10.0;
+            let dy = p[1] as f64 - 10.0;
+            dx * dx + dy * dy < 9.0
+        }));
+    }
+
+    #[test]
+    fn rubber_band_line_follows_cursor() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Line;
+        let p = app.sketch.add_point(0.0, 0.0);
+        app.sketch_last_point = Some(p);
+        // Cursor at (30, 0): one extra segment from (0,0) to (30,0).
+        let segs = app.sketch_segments(Some((30.0, 0.0)));
+        assert!(
+            segs.windows(2).any(|w| w[0] == [0.0, 0.0, 0.0] && w[1] == [30.0, 0.0, 0.0]),
+            "rubber-band segment missing in {segs:?}"
+        );
+        // No cursor → no rubber band.
+        let base = app.sketch_segments(None);
+        assert!(
+            !base.windows(2).any(|w| w[0] == [0.0, 0.0, 0.0] && w[1] == [30.0, 0.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn rubber_band_circle_follows_cursor() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Circle;
+        let c = app.sketch.add_point(0.0, 0.0);
+        app.sketch_last_point = Some(c);
+        // Cursor at (10, 0): preview circle of radius 10 → 32-gon, positions
+        // on the 10mm circle.
+        let segs = app.sketch_segments(Some((10.0, 0.0)));
+        let on_circle = segs
+            .iter()
+            .any(|p| ((p[0] as f64 - 10.0f64).powi(2) + (p[1] as f64).powi(2)).sqrt() < 1.0);
+        assert!(on_circle, "no preview circle position at radius 10");
+    }
+
+    #[test]
+    fn escape_clears_tool_and_chain() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Line;
+        let p = app.sketch.add_point(0.0, 0.0);
+        app.sketch_last_point = Some(p);
+        app.cancel_tool();
+        assert_eq!(app.tool, Tool::None);
+        assert_eq!(app.sketch_last_point, None);
+    }
+
     // Real-click reproduction through a headless eframe harness: entering
     // sketch mode and clicking with the Line tool MUST create a line.
     // Skipped unless E2E=1: needs a GPU adapter (wgpu headless).
@@ -453,6 +557,8 @@ impl eframe::App for ViewApp {
         let mut orbit = (0.0, 0.0);
         let mut pan = (0.0, 0.0);
         let mut zoom = 1.0f32;
+        let mut cancelled = false;
+        let mut cursor_plane: Option<(f64, f64)> = None;
         ui.ctx().input(|i| {
             let p = &i.pointer;
             if self.mode == Mode::Orbit {
@@ -463,12 +569,37 @@ impl eframe::App for ViewApp {
                     let d = p.delta();
                     pan = (d.x, d.y);
                 }
+            } else {
+                // Esc or right-click cancels the active tool / chain.
+                if i.key_pressed(egui::Key::Escape) || p.secondary_clicked() {
+                    cancelled = true;
+                }
             }
             zoom = (1.0f32 - i.smooth_scroll_delta().y * 0.0015).max(1e-3);
         });
         self.camera.orbit(orbit.0, orbit.1);
         self.camera.pan(pan.0 * 0.002, pan.1 * 0.002);
         self.camera.zoom(zoom);
+
+        if cancelled {
+            self.cancel_tool();
+            self.sketch_dirty = true;
+        }
+
+        // Current cursor position on the sketch plane, for rubber-band
+        // previews (needs the camera AFTER pan/zoom above).
+        if self.mode == Mode::Sketch
+            && self.tool != Tool::None
+            && let Some(hover) = ui.ctx().input(|i| i.pointer.hover_pos())
+            && rect.contains(hover)
+        {
+            let ndc = glam::Vec2::new(
+                2.0 * (hover.x - rect.left()) / rect.width() - 1.0,
+                1.0 - 2.0 * (hover.y - rect.top()) / rect.height(),
+            );
+            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
+            cursor_plane = ray_plane_z0(origin, dir).map(|p| (p.x as f64, p.y as f64));
+        }
 
         if viewport.clicked()
             && click_routes_to_sketch(self.mode)
@@ -484,8 +615,13 @@ impl eframe::App for ViewApp {
             }
         }
 
-        if self.sketch_dirty {
-            self.viewport.set_sketch(self.sketch_segments());
+        // The overlay re-renders whenever the sketch changes OR the cursor
+        // moves in a tool chain (rubber band) — cheap, so rebuild per frame
+        // while a tool is active.
+        if self.sketch_dirty
+            || (self.tool != Tool::None && self.sketch_last_point.is_some())
+        {
+            self.viewport.set_sketch(self.sketch_segments(cursor_plane));
             self.sketch_dirty = false;
         }
 
