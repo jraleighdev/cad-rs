@@ -241,6 +241,50 @@ fn dist_point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f
     ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
 }
 
+/// Whether a primary click routes into the sketch (drawing or selection).
+/// Any click in sketch mode over the viewport counts: with a tool active it
+/// draws; with no tool it selects.
+fn click_routes_to_sketch(mode: Mode, _tool: Tool, over_ui: bool) -> bool {
+    mode == Mode::Sketch && !over_ui
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entity_line_id(e: &model::SketchEntity) -> u32 {
+        match e {
+            model::SketchEntity::Line { id, .. } => *id,
+            _ => unreachable!("line_id on non-line"),
+        }
+    }
+
+    #[test]
+    fn sketch_click_without_tool_selects() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.sketch.add_line(a, b);
+        app.tool = Tool::None;
+        // Click on the middle of the line.
+        app.sketch_click((25.0, 0.0));
+        assert_eq!(
+            app.selected,
+            Some(Selection::Line(entity_line_id(&app.sketch.entities[0])))
+        );
+    }
+
+    #[test]
+    fn click_routes_to_sketch_in_sketch_mode_without_tool() {
+        // Regression: the gate used to require tool != None, which made
+        // selection unreachable.
+        assert!(click_routes_to_sketch(Mode::Sketch, Tool::None, false));
+        assert!(!click_routes_to_sketch(Mode::Sketch, Tool::None, true));
+        assert!(!click_routes_to_sketch(Mode::Orbit, Tool::None, false));
+    }
+}
+
 impl eframe::App for ViewApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         ui.painter().rect_filled(
@@ -385,12 +429,14 @@ impl eframe::App for ViewApp {
                 }
             }
             zoom = (1.0f32 - i.smooth_scroll_delta().y * 0.0015).max(1e-3);
-            if self.mode == Mode::Sketch
-                && self.tool != Tool::None
-                && p.primary_clicked()
+            if p.primary_clicked()
                 && p.interact_pos().map(|pos| rect.contains(pos)).unwrap_or(false)
             {
-                clicked = Some(p.interact_pos().unwrap());
+                // Route the decision through the tested gate: with a tool
+                // active it draws; with no tool it selects.
+                if click_routes_to_sketch(self.mode, self.tool, ui.ctx().is_pointer_over_egui()) {
+                    clicked = Some(p.interact_pos().unwrap());
+                }
             }
         });
         self.camera.orbit(orbit.0, orbit.1);

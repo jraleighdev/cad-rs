@@ -282,7 +282,8 @@ impl System {
             0 => SolveStatus::SolvedOk {
                 dof: sys.dof as u32,
             },
-            1 | 2 => SolveStatus::Inconsistent,
+            1 => SolveStatus::Inconsistent,
+            2 => SolveStatus::DidntConverge,
             3 => SolveStatus::TooManyUnknowns,
             4 => SolveStatus::RedundantOk,
             _ => SolveStatus::DidntConverge,
