@@ -166,7 +166,29 @@ impl System {
         self.entities.push(e);
     }
 
-    pub fn add_circle(&mut self, h: u32, workplane: u32, center: u32, radius_param: u32) {
+    pub fn add_distance_entity(&mut self, h: u32, workplane: u32, param: u32) {
+        let mut e = SlvsEntity {
+            h,
+            group: 1,
+            kind: 70000, // SLVS_E_DISTANCE
+            wrkpl: workplane,
+            ..Default::default()
+        };
+        e.param[0] = param;
+        self.entities.push(e);
+    }
+
+    pub fn add_circle(
+        &mut self,
+        h: u32,
+        workplane: u32,
+        center: u32,
+        normal: u32,
+        distance_entity: u32,
+        radius_param: u32,
+    ) {
+        // slvs.h Slvs_MakeCircle: point[0] = center, normal = normal entity,
+        // distance = DISTANCE entity wrapping the radius param.
         let mut e = SlvsEntity {
             h,
             group: 1,
@@ -174,9 +196,9 @@ impl System {
             wrkpl: workplane,
             ..Default::default()
         };
-        // slvs.h: a circle is a normal + center point + distance (radius).
         e.point[0] = center;
-        e.distance = radius_param;
+        e.normal = normal;
+        e.distance = distance_entity;
         self.entities.push(e);
     }
 
