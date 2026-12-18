@@ -49,6 +49,8 @@ struct ViewApp {
     /// Last drawn grid: (plane, center u/v, pitch, divisions).
     grid_key: Option<(u8, i64, i64, i64, i32)>,
     selected: Option<Selection>,
+    /// Second line of a pair selection (for parallel/perpendicular/...).
+    selected_extra: Option<Selection>,
     last_status: Option<model::SolveStatus>,
 }
 
@@ -131,9 +133,11 @@ impl ViewApp {
         }
 
         for e in &self.sketch.entities {
-            let is_selected = match (&self.selected, e) {
-                (Some(Selection::Line(id)), model::SketchEntity::Line { id: i, .. })
-                | (Some(Selection::Circle(id)), model::SketchEntity::Circle { id: i, .. }) => *id == *i,
+            let is_selected = match (&self.selected, &self.selected_extra, e) {
+                (Some(Selection::Line(id)), _, model::SketchEntity::Line { id: i, .. })
+                | (Some(Selection::Circle(id)), _, model::SketchEntity::Circle { id: i, .. })
+                | (_, Some(Selection::Line(id)), model::SketchEntity::Line { id: i, .. })
+                | (_, Some(Selection::Circle(id)), model::SketchEntity::Circle { id: i, .. }) => *id == *i,
                 _ => false,
             };
             let dest = if is_selected { &mut highlighted } else { &mut segs };
@@ -201,6 +205,7 @@ impl ViewApp {
         self.tool = Tool::None;
         self.sketch_last_point = None;
         self.selected = None;
+        self.selected_extra = None;
     }
 
     /// Handle a primary click in sketch mode at plane coordinates.
@@ -247,6 +252,7 @@ impl ViewApp {
             Selection::Line(id) | Selection::Circle(id) => self.sketch.remove_entity(id),
         }
         self.selected = None;
+        self.selected_extra = None;
         self.re_solve();
     }
 
@@ -274,12 +280,65 @@ impl ViewApp {
                 });
             }
         }
-        self.selected = best.map(|(_, s)| s);
+        if let Some(s) = best.map(|(_, s)| s) {
+            if self.selected.is_none() {
+                self.selected = Some(s);
+            } else if self.selected != Some(s) && self.selected_extra.is_none() {
+                self.selected_extra = Some(s);
+            } else {
+                // Third click (or same entity): restart the selection.
+                self.selected = Some(s);
+                self.selected_extra = None;
+            }
+        } else {
+            // Empty space: deselect everything.
+            self.selected = None;
+            self.selected_extra = None;
+        }
+    }
+
+    /// The geometric constraints the current selection can produce:
+    /// one line → Horizontal/Vertical; two lines → pair constraints.
+    fn constraints_for_selection(&self) -> Vec<model::SketchConstraint> {
+        match (self.selected, self.selected_extra) {
+            (Some(Selection::Line(l)), None) => vec![
+                model::SketchConstraint::Horizontal { line: l },
+                model::SketchConstraint::Vertical { line: l },
+            ],
+            (Some(Selection::Line(a)), Some(Selection::Line(b))) => {
+                let (au, av) = self.sketch.point_pos(self.line_points(a).0);
+                let (bu, bv) = self.sketch.point_pos(self.line_points(a).1);
+                let (cu, cv) = self.sketch.point_pos(self.line_points(b).0);
+                let (du, dv) = self.sketch.point_pos(self.line_points(b).1);
+                let d1 = (bu - au, bv - av);
+                let d2 = (du - cu, dv - cv);
+                let dot = d1.0 * d2.0 + d1.1 * d2.1;
+                let m = (d1.0 * d1.0 + d1.1 * d1.1).sqrt() * (d2.0 * d2.0 + d2.1 * d2.1).sqrt();
+                let degrees = (dot / m).clamp(-1.0, 1.0).acos() * 180.0 / std::f64::consts::PI;
+                vec![
+                    model::SketchConstraint::Parallel { a, b },
+                    model::SketchConstraint::Perpendicular { a, b },
+                    model::SketchConstraint::EqualLength { a, b },
+                    model::SketchConstraint::Angle { a, b, degrees },
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn line_points(&self, line: u32) -> (u32, u32) {
+        self.sketch
+            .entities
+            .iter()
+            .find_map(|e| match e {
+                model::SketchEntity::Line { id: i, p1, p2 } if *i == line => Some((*p1, *p2)),
+                _ => None,
+            })
+            .unwrap_or((0, 0))
     }
 
     /// Add a dimension to the current selection at its current size.
-    fn add_dimension_to_selection(&mut self) {
-        let Some(sel) = self.selected else { return };
+    fn add_dimension_to_selection(&mut self) {        let Some(sel) = self.selected else { return };
         let constraint = match sel {
             Selection::Line(id) => {
                 let Some((a, b)) = self.sketch.entities.iter().find_map(|e| match *e {
@@ -726,6 +785,7 @@ impl eframe::App for ViewApp {
                     self.tool = Tool::None;
                     self.sketch_last_point = None;
                     self.selected = None;
+                    self.selected_extra = None;
                     self.last_status = None;
                     self.sketch_dirty = true;
                 }
@@ -779,6 +839,27 @@ impl eframe::App for ViewApp {
                                 model::SketchConstraint::Coincident { .. } => {
                                     ui.label(format!("{mark}coincident"));
                                 }
+                                model::SketchConstraint::Horizontal { .. } => {
+                                    ui.label(format!("{mark}horizontal"));
+                                }
+                                model::SketchConstraint::Vertical { .. } => {
+                                    ui.label(format!("{mark}vertical"));
+                                }
+                                model::SketchConstraint::Parallel { .. } => {
+                                    ui.label(format!("{mark}parallel"));
+                                }
+                                model::SketchConstraint::Perpendicular { .. } => {
+                                    ui.label(format!("{mark}perpendicular"));
+                                }
+                                model::SketchConstraint::EqualLength { .. } => {
+                                    ui.label(format!("{mark}equal length"));
+                                }
+                                model::SketchConstraint::Angle { degrees, .. } => {
+                                    ui.label(format!("{mark}{:.0}°", degrees));
+                                }
+                                model::SketchConstraint::Tangent { .. } => {
+                                    ui.label(format!("{mark}tangent"));
+                                }
                             }
                             if ui.button("✕").clicked() {
                                 self.sketch.remove_constraint(idx);
@@ -787,12 +868,37 @@ impl eframe::App for ViewApp {
                         });
                     }
                     ui.separator();
-                    let sel_label = match self.selected {
-                        Some(Selection::Line(_)) => "line selected — Add Distance",
-                        Some(Selection::Circle(_)) => "circle selected — Add Diameter",
-                        None => "click an entity to select",
+                    let sel_label = match (self.selected, self.selected_extra) {
+                        (Some(Selection::Line(_)), None) => "line selected — H/V or Add Distance",
+                        (Some(Selection::Line(_)), Some(Selection::Line(_))) => {
+                            "two lines selected — parallel / perpendicular / equal / angle"
+                        }
+                        (Some(Selection::Circle(_)), None) => "circle selected — Add Diameter",
+                        (None, _) => "click an entity to select",
+                        _ => "select one or two lines",
                     };
                     ui.label(sel_label);
+                    if !self.constraints_for_selection().is_empty() {
+                        ui.horizontal(|ui| {
+                            for c in self.constraints_for_selection() {
+                                let label = match c {
+                                    model::SketchConstraint::Horizontal { .. } => "H".to_string(),
+                                    model::SketchConstraint::Vertical { .. } => "V".to_string(),
+                                    model::SketchConstraint::Parallel { .. } => "∥".to_string(),
+                                    model::SketchConstraint::Perpendicular { .. } => "⊥".to_string(),
+                                    model::SketchConstraint::EqualLength { .. } => "=".to_string(),
+                                    model::SketchConstraint::Angle { degrees, .. } => {
+                                        format!("{:.0}°", degrees)
+                                    }
+                                    _ => continue,
+                                };
+                                if ui.button(label).clicked() {
+                                    let _ = self.sketch.add_constraint(c);
+                                    re_solve_needed = true;
+                                }
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         if self.selected.is_some() && ui.button("Add Dimension").clicked() {
                             self.add_dimension_to_selection();
