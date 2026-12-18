@@ -1,4 +1,4 @@
-use glam::{Mat4, Vec3, camera::rh};
+use glam::{Mat4, Vec2, Vec3, Vec4, camera::rh};
 
 pub const MIN_ZOOM_RADIUS: f32 = 0.5;
 pub const MAX_ZOOM_RADIUS: f32 = 2000.0;
@@ -58,6 +58,33 @@ impl Camera {
     pub fn zoom(&mut self, factor: f32) {
         self.radius = (self.radius * factor).clamp(MIN_ZOOM_RADIUS, MAX_ZOOM_RADIUS);
     }
+
+    /// A view ray through the given NDC point: (origin, normalized direction).
+    pub fn view_ray(&self, ndc: glam::Vec2) -> (Vec3, Vec3) {
+        let vp = self.projection(1.0) * self.view();
+        let inv = vp.inverse();
+        let unproj = |ndc: Vec3| {
+            let clip = Vec4::new(ndc.x, ndc.y, ndc.z, 1.0);
+            let p = inv * clip;
+            Vec3::new(p.x / p.w, p.y / p.w, p.z / p.w)
+        };
+        let near = unproj(Vec3::new(ndc.x, ndc.y, 0.0));
+        let far = unproj(Vec3::new(ndc.x, ndc.y, 1.0));
+        (near, (far - near).normalize())
+    }
+}
+
+/// Intersect a ray with the z = 0 plane (the XY workplane); returns (x, y) mm.
+pub fn ray_plane_z0(origin: Vec3, dir: Vec3) -> Option<Vec2> {
+    if dir.z.abs() < 1e-9 {
+        return None;
+    }
+    let t = -origin.z / dir.z;
+    if !t.is_finite() {
+        return None;
+    }
+    let hit = origin + dir * t;
+    Some(Vec2::new(hit.x, hit.y))
 }
 
 #[cfg(test)]
@@ -94,5 +121,51 @@ mod tests {
         let t = view.transform_point3(cam.target);
         assert!(t.x.abs() < 1e-4 && t.y.abs() < 1e-4, "got {t:?}");
         assert!((t.z + cam.radius).abs() < 1e-2, "got {t:?}");
+    }
+
+    #[test]
+    fn unproject_center_hits_origin() {
+        // Sketch camera: on the +Z axis looking along the plane normal.
+        let mut cam = Camera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 90.0_f32.to_radians();
+        cam.pitch = 0.0;
+        let (origin, dir) = cam.view_ray(glam::Vec2::ZERO);
+        let hit = ray_plane_z0(origin, dir).expect("ray should hit plane");
+        assert!(hit.abs_diff_eq(glam::Vec2::ZERO, 1e-2), "got {hit:?}");
+    }
+
+    #[test]
+    fn unproject_corners_consistent() {
+        let mut cam = Camera::default();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 90.0_f32.to_radians();
+        cam.pitch = 0.0;
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                let (origin, dir) = cam.view_ray(glam::Vec2::new(sx, sy));
+                let hit = ray_plane_z0(origin, dir).expect("ray should hit plane");
+                // Corner rays must land symmetric across both axes.
+                assert!(hit.x.abs() > 1.0 && hit.y.abs() > 1.0, "got {hit:?}");
+                let (o2, d2) = cam.view_ray(glam::Vec2::new(-sx, -sy));
+                let mirrored = ray_plane_z0(o2, d2).unwrap();
+                let neg = -mirrored;
+                assert!(
+                    (hit.x + mirrored.x).abs() < 1e-2 && (hit.y + mirrored.y).abs() < 1e-2,
+                    "{hit:?} vs {neg:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ray_parallel_to_plane_returns_none() {
+        // Camera in the z=0 plane looking along it: ray parallel → no hit.
+        let mut cam = Camera::default();
+        cam.pitch = 0.0;
+        cam.yaw = 0.0;
+        cam.target = Vec3::new(0.0, 100.0, 0.0);
+        let (origin, dir) = cam.view_ray(glam::Vec2::ZERO);
+        assert!(ray_plane_z0(origin, dir).is_none());
     }
 }
