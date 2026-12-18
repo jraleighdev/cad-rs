@@ -14,3 +14,6 @@ bytemuck = { workspace = true }
 rfd = { workspace = true }
 kernel = { path = "../kernel" }
 model = { path = "../model" }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "eframe"] }

@@ -56,6 +56,13 @@ fn inconsistent_reports_error() {
 }
 
 #[test]
+fn single_point_no_constraints_solves() {
+    let mut sk = Sketch::new();
+    sk.add_point(10.0, 20.0);
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+}
+
+#[test]
 fn distinct_points_same_position_stay_distinct() {
     let mut sk = Sketch::new();
     let a = sk.add_point(10.0, 20.0);

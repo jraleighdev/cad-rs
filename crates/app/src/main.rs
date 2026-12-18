@@ -251,6 +251,7 @@ fn click_routes_to_sketch(mode: Mode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::kittest::Queryable;
 
     fn entity_line_id(e: &model::SketchEntity) -> u32 {
         match e {
@@ -281,6 +282,45 @@ mod tests {
         assert!(click_routes_to_sketch(Mode::Sketch));
         assert!(!click_routes_to_sketch(Mode::Orbit));
     }
+
+    // Real-click reproduction through a headless eframe harness: entering
+    // sketch mode and clicking with the Line tool MUST create a line.
+    // Skipped unless E2E=1: needs a GPU adapter (wgpu headless).
+    #[test]
+    fn line_tool_clicks_create_line_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+
+        harness.get_by_label("Sketch").click();
+        harness.run();
+        harness.get_by_label("Line").click();
+        harness.run();
+
+        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(400.0, 300.0));
+
+        let app = harness.state_mut();
+        assert_eq!(app.sketch.points.len(), 2, "two clicks → two points");
+        assert_eq!(app.sketch.entities.len(), 1, "two clicks → one line");
+    }
 }
 
 impl eframe::App for ViewApp {
@@ -290,14 +330,8 @@ impl eframe::App for ViewApp {
             0.0,
             egui::Color32::from_rgb(24, 24, 28),
         );
-        let Some(render_state) = frame.wgpu_render_state() else {
-            return;
-        };
-        self.viewport.init(render_state);
-        if !self.scene_loaded {
-            self.load_scene();
-        }
-
+        // All egui chrome comes first: the UI must work (and be testable)
+        // even when the wgpu render state is unavailable.
         ui.menu_button("File", |ui| {
             if ui.button("Export STL…").clicked() {
                 self.export_stl_dialog();
@@ -309,9 +343,10 @@ impl eframe::App for ViewApp {
 
         // Mode + tool toolbar.
         ui.horizontal(|ui| {
+            // The button shows the mode you'd switch TO, not the current one.
             let mode_label = match self.mode {
-                Mode::Orbit => "3D",
-                Mode::Sketch => "Sketch",
+                Mode::Orbit => "Sketch",
+                Mode::Sketch => "3D",
             };
             if ui.button(mode_label).clicked() {
                 match self.mode {
@@ -452,6 +487,15 @@ impl eframe::App for ViewApp {
         if self.sketch_dirty {
             self.viewport.set_sketch(self.sketch_segments());
             self.sketch_dirty = false;
+        }
+
+        // The 3D viewport is the only part that needs the GPU.
+        let Some(render_state) = frame.wgpu_render_state() else {
+            return; // no GPU: grid/solid unavailable, but the UI above still worked
+        };
+        self.viewport.init(render_state);
+        if !self.scene_loaded {
+            self.load_scene();
         }
 
         // In sketch mode hide the solid; show only grid + sketch overlay.

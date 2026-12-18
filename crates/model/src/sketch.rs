@@ -40,7 +40,7 @@ pub enum SketchError {
     UnknownConstraint,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Sketch {
     pub points: Vec<Point2>,
     pub entities: Vec<SketchEntity>,
@@ -49,6 +49,15 @@ pub struct Sketch {
     next_point: u32,
     next_entity: u32,
     next_param: u32,
+}
+
+// Default must be the anchored workplane sketch, never an empty one —
+// a bare Default-derived sketch has no workplane params and the solver
+// aborts on missing handles.
+impl Default for Sketch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Sketch {
