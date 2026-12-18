@@ -408,11 +408,10 @@ impl eframe::App for ViewApp {
             }
         }
 
-        // Viewport click surface: allocated FIRST so toolbar buttons, menus
-        // and windows (drawn later, on top) keep their own clicks. This is
-        // the only reliable click arbitration in egui — raw pointer state
-        // cannot tell widget clicks from viewport clicks.
-        let rect = ui.max_rect();
+        // Viewport click surface: takes the space BELOW the toolbar only, so
+        // it never overlaps the toolbar, menu or windows — no arbitration
+        // games, buttons always work, viewport always clickable.
+        let rect = ui.available_rect_before_wrap();
         let viewport = ui.allocate_rect(rect, egui::Sense::click());
 
         // Camera input: orbit/pan/zoom in 3D mode; zoom/pan only in sketch mode.
