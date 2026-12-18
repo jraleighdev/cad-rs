@@ -32,6 +32,13 @@ impl SketchEntity {
             SketchEntity::Line { id, .. } | SketchEntity::Circle { id, .. } => *id,
         }
     }
+
+    pub fn references_point(&self, pid: u32) -> bool {
+        match self {
+            SketchEntity::Line { p1, p2, .. } => *p1 == pid || *p2 == pid,
+            SketchEntity::Circle { center, .. } => *center == pid,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -184,6 +191,85 @@ impl Sketch {
     pub fn remove_constraint(&mut self, index: u32) {
         if (index as usize) < self.constraints.len() {
             self.constraints.remove(index as usize);
+        }
+    }
+
+    /// Remove an entity (or a bare point) plus everything that only existed
+    /// to support it: dependent entities, referenced points, and constraints
+    /// referencing removed geometry.
+    ///
+    /// Semantics: deleting an entity takes its referenced points with it;
+    /// deleting a point takes entities through it, but their other endpoints
+    /// survive (they may be independently drawn points).
+    pub fn remove_entity(&mut self, id: u32) {
+        let mut dead_points: Vec<u32> = Vec::new();
+        let mut removed_entities: Vec<u32> = Vec::new();
+        self.collect_removal(id, true, &mut dead_points, &mut removed_entities);
+
+        self.entities.retain(|e| !removed_entities.contains(&e.id()));
+
+        // A candidate point stays if a surviving entity still references it,
+        // and the workplane origin is never deletable.
+        dead_points.retain(|pid| {
+            *pid != ORIGIN_POINT
+                && self
+                    .entities
+                    .iter()
+                    .all(|e| !e.references_point(*pid))
+        });
+        for pid in &dead_points {
+            self.points.retain(|p| p.id != *pid);
+        }
+
+        // Constraints referencing removed points or entities die with them.
+        let gone_entities: std::collections::HashSet<u32> = removed_entities.into_iter().collect();
+        let gone_points: std::collections::HashSet<u32> = dead_points.iter().copied().collect();
+        self.constraints.retain(|c| match *c {
+            SketchConstraint::Coincident { a, b } => {
+                !(gone_points.contains(&a) || gone_points.contains(&b))
+            }
+            SketchConstraint::Distance { a, b, .. } => {
+                !(gone_points.contains(&a) || gone_points.contains(&b))
+            }
+            SketchConstraint::Diameter { circle, .. } => !gone_entities.contains(&circle),
+        });
+    }
+
+    /// Walk what dies when `id` is removed. `sweep_endpoints` is true when
+    /// `id` is an entity being deleted directly (its points die with it) and
+    /// false for entities removed only because they pass through a deleted
+    /// point (their other endpoints are independent).
+    fn collect_removal(
+        &self,
+        id: u32,
+        sweep_endpoints: bool,
+        dead_points: &mut Vec<u32>,
+        removed_entities: &mut Vec<u32>,
+    ) {
+        if let Some(e) = self.entities.iter().find(|e| e.id() == id) {
+            removed_entities.push(id);
+            if sweep_endpoints {
+                match *e {
+                    SketchEntity::Line { p1, p2, .. } => {
+                        dead_points.push(p1);
+                        dead_points.push(p2);
+                    }
+                    SketchEntity::Circle { center, .. } => dead_points.push(center),
+                }
+            }
+            return;
+        }
+        // A bare point: dependent entities go too, without sweeping their
+        // other endpoints.
+        dead_points.push(id);
+        let dependent: Vec<u32> = self
+            .entities
+            .iter()
+            .filter(|e| e.references_point(id))
+            .map(|e| e.id())
+            .collect();
+        for dep in dependent {
+            self.collect_removal(dep, false, dead_points, removed_entities);
         }
     }
 

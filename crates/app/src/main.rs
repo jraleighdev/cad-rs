@@ -192,6 +192,16 @@ impl ViewApp {
         self.sketch_dirty = true;
     }
 
+    /// Delete the selected entity and everything only it supported.
+    fn delete_selected(&mut self) {
+        let Some(sel) = self.selected else { return };
+        match sel {
+            Selection::Line(id) | Selection::Circle(id) => self.sketch.remove_entity(id),
+        }
+        self.selected = None;
+        self.re_solve();
+    }
+
     /// Select the nearest line/circle within a small plane distance.
     fn try_select(&mut self, pos: (f64, f64)) {
         const THRESHOLD: f64 = 2.5; // mm
@@ -584,10 +594,16 @@ impl eframe::App for ViewApp {
                         None => "click an entity to select",
                     };
                     ui.label(sel_label);
-                    if self.selected.is_some() && ui.button("Add Dimension").clicked() {
-                        self.add_dimension_to_selection();
-                        re_solve_needed = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if self.selected.is_some() && ui.button("Add Dimension").clicked() {
+                            self.add_dimension_to_selection();
+                            re_solve_needed = true;
+                        }
+                        if self.selected.is_some() && ui.button("Delete").clicked() {
+                            self.delete_selected();
+                            re_solve_needed = true;
+                        }
+                    });
                     ui.separator();
                     ui.label(match self.last_status {
                         Some(model::SolveStatus::SolvedOk { dof }) => {
@@ -616,6 +632,7 @@ impl eframe::App for ViewApp {
         let mut pan = (0.0, 0.0);
         let mut zoom = 1.0f32;
         let mut cancelled = false;
+        let mut delete_requested = false;
         let mut cursor_plane: Option<(f64, f64)> = None;
         ui.ctx().input(|i| {
             let p = &i.pointer;
@@ -628,9 +645,13 @@ impl eframe::App for ViewApp {
                     pan = (d.x, d.y);
                 }
             } else {
-                // Esc or right-click cancels the active tool / chain.
+                // Esc or right-click cancels the active tool / chain;
+                // Delete removes the selected entity.
                 if i.key_pressed(egui::Key::Escape) || p.secondary_clicked() {
                     cancelled = true;
+                }
+                if self.selected.is_some() && i.key_pressed(egui::Key::Delete) {
+                    delete_requested = true;
                 }
             }
             zoom = (1.0f32 - i.smooth_scroll_delta().y * 0.0015).max(1e-3);
@@ -642,6 +663,9 @@ impl eframe::App for ViewApp {
         if cancelled {
             self.cancel_tool();
             self.sketch_dirty = true;
+        }
+        if delete_requested {
+            self.delete_selected();
         }
 
         // Current cursor position on the sketch plane, for rubber-band
