@@ -26,6 +26,7 @@ enum Tool {
     None,
     Line,
     Circle,
+    Rectangle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,6 +194,20 @@ impl ViewApp {
                         Self::push_plane_circle(&mut segs, &self.sketch.plane, pu, pv, r);
                     }
                 }
+                Tool::Rectangle => {
+                    // Opposite corners: (pu,cu) x (pv,cv).
+                    for (u1, v1, u2, v2) in [
+                        (pu, pv, cu, pv),
+                        (cu, pv, cu, cv),
+                        (cu, cv, pu, cv),
+                        (pu, cv, pu, pv),
+                    ] {
+                        let wa = self.sketch.plane.to_world(u1, v1);
+                        let wb = self.sketch.plane.to_world(u2, v2);
+                        segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                        segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                    }
+                }
                 Tool::None => {}
             }
         }
@@ -248,6 +263,40 @@ impl ViewApp {
                     self.sketch_last_point = Some(p);
                 }
                 self.re_solve();
+            }
+            Tool::Rectangle => {
+                if self.sketch_last_point.is_none() {
+                    // First corner; preview until the opposite corner lands.
+                    self.sketch_last_point = Some(self.sketch.add_point(pos.0, pos.1));
+                } else {
+                    let a = self.sketch_last_point.take().unwrap();
+                    let (au, av) = self.sketch.point_pos(a);
+                    let (bu, bv) = (pos.0, pos.1);
+                    let c = self.sketch.add_point(bu, av);
+                    let d = self.sketch.add_point(au, bv);
+                    let b = self.sketch.add_point(bu, bv);
+                    // Shared endpoints join the edges (no coincidences needed);
+                    // H/V keep it rectangular under later dimension edits.
+                    let ab = self.sketch.add_line(a, c);
+                    let bc = self.sketch.add_line(c, b);
+                    let cd = self.sketch.add_line(b, d);
+                    let da = self.sketch.add_line(d, a);
+                    let _ = self.sketch.add_constraint(
+                        model::SketchConstraint::Horizontal { line: ab },
+                    );
+                    let _ = self.sketch.add_constraint(
+                        model::SketchConstraint::Vertical { line: bc },
+                    );
+                    let _ = self.sketch.add_constraint(
+                        model::SketchConstraint::Horizontal { line: cd },
+                    );
+                    let _ = self.sketch.add_constraint(
+                        model::SketchConstraint::Vertical { line: da },
+                    );
+                    // One-shot: completed rectangle disarms.
+                    self.tool = Tool::None;
+                    self.re_solve();
+                }
             }
             Tool::Circle => match self.sketch_last_point {
                 None => {
@@ -535,8 +584,12 @@ impl ViewApp {
     /// Sketch menu actions — identical to the toolbar buttons.
     fn sketch_menu_action(&mut self, item: &str) {
         match item {
-            "Line" | "Circle" => {
-                self.tool = if item == "Line" { Tool::Line } else { Tool::Circle };
+            "Line" | "Circle" | "Rectangle" => {
+                self.tool = match item {
+                    "Line" => Tool::Line,
+                    "Circle" => Tool::Circle,
+                    _ => Tool::Rectangle,
+                };
                 self.sketch_last_point = None;
                 self.selected.clear();
             }
@@ -655,6 +708,13 @@ impl ViewApp {
                     self.sketch_last_point = None;
                     self.selected.clear();
                 }
+                let rect_btn =
+                    egui::Button::new("Rect").selected(self.tool == Tool::Rectangle);
+                if ui.add(rect_btn).clicked() {
+                    self.tool = Tool::Rectangle;
+                    self.sketch_last_point = None;
+                    self.selected.clear();
+                }
                 ui.separator();
                 ui.label("plane");
                 for (label, plane) in [
@@ -770,7 +830,7 @@ impl ViewApp {
                                     ui.label(format!("{mark}tangent"));
                                 }
                             }
-                            if ui.button("✕").clicked() {
+                            if ui.button("X").clicked() {
                                 self.sketch.remove_constraint(idx);
                                 re_solve_needed = true;
                             }
@@ -945,7 +1005,7 @@ fn edit_menu_items() -> Vec<&'static str> {
 }
 
 fn sketch_menu_items() -> Vec<&'static str> {
-    vec!["Line", "Circle", "Clear sketch"]
+    vec!["Line", "Circle", "Rectangle", "Clear sketch"]
 }
 
 /// Sketch-mode tools the toolbar offers; empty in orbit (3D) mode —
@@ -953,7 +1013,7 @@ fn sketch_menu_items() -> Vec<&'static str> {
 #[cfg(test)] // the toolbar's `if self.mode == Sketch` guard is the runtime side
 fn toolbar_tools(mode: Mode) -> Vec<&'static str> {
     match mode {
-        Mode::Sketch => vec!["Line", "Circle", "Clear"],
+        Mode::Sketch => vec!["Line", "Circle", "Rect", "Clear"],
         Mode::Orbit => vec![],
     }
 }
@@ -975,7 +1035,7 @@ mod tests {
         let mut app = ViewApp::default();
         app.enter_sketch();
         assert_eq!(edit_menu_items(), vec!["Delete selected"]);
-        assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Clear sketch"]);
+        assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Rectangle", "Clear sketch"]);
     }
 
     #[test]
@@ -1023,6 +1083,40 @@ mod tests {
             (yaw0 - yaw1).abs() < 1e-4,
             "panel resize rotated the model: {yaw0} -> {yaw1}"
         );
+    }
+
+    #[test]
+    fn rectangle_tool_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Rect").click();
+        harness.run();
+        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(500.0, 400.0));
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.sketch.entities.len(), 4, "two corner clicks → 4 edges");
+        assert_eq!(app.tool, Tool::None, "tool disarmed after rectangle");
     }
 
     #[test]
@@ -1130,10 +1224,40 @@ mod tests {
         let mut app = ViewApp::default();
         app.enter_sketch();
         // Sketch mode: tool buttons offered.
-        assert_eq!(toolbar_tools(app.mode), vec!["Line", "Circle", "Clear"]);
+        assert_eq!(toolbar_tools(app.mode), vec!["Line", "Circle", "Rect", "Clear"]);
         // Orbit (3D) mode: no sketch tools.
         app.mode = Mode::Orbit;
         assert!(toolbar_tools(app.mode).is_empty());
+    }
+
+    #[test]
+    fn rectangle_tool_two_corners_makes_constrained_rect() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        // First corner, then the opposite corner.
+        app.sketch_click((10.0, 10.0));
+        assert_eq!(app.sketch.points.len(), 1, "first click places one corner");
+        app.sketch_click((60.0, 30.0));
+        // 4 corners, 4 edges, shape held rectangular.
+        assert_eq!(app.sketch.points.len(), 4);
+        assert_eq!(app.sketch.entities.len(), 4, "rectangle has 4 lines");
+        let h = app
+            .sketch
+            .constraints
+            .iter()
+            .filter(|c| matches!(c, model::SketchConstraint::Horizontal { .. }))
+            .count();
+        let v = app
+            .sketch
+            .constraints
+            .iter()
+            .filter(|c| matches!(c, model::SketchConstraint::Vertical { .. }))
+            .count();
+        assert_eq!(h, 2, "two horizontal edges");
+        assert_eq!(v, 2, "two vertical edges");
+        // One-shot: tool disarms after completion.
+        assert_eq!(app.tool, Tool::None);
     }
 
     #[test]
