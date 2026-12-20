@@ -60,6 +60,10 @@ struct ViewApp {
     /// Whether the current pointer press has moved beyond click distance.
     drag_moved: bool,
     was_primary_down: bool,
+    /// Whether the current primary drag started inside the viewport —
+    /// drags that started on panels (resize handles, tree rows) must not
+    /// orbit/pan the camera.
+    viewport_drag: bool,
     last_status: Option<model::SolveStatus>,
 }
 
@@ -678,12 +682,11 @@ impl ViewApp {
             }
         });
     }
-    /// Right properties panel (sketch mode only): the constraint list and
-    /// selection actions, body moved verbatim from the old Dimensions window.
+    /// Right properties panel: constraint list and selection actions, body
+    /// moved verbatim from the old Dimensions window. Shown in both modes;
+    /// sketch editing only makes sense in sketch mode, but the constraint
+    /// list and solve status are useful in 3D too.
     fn properties_panel(&mut self, ui: &mut egui::Ui) {
-        if self.mode != Mode::Sketch {
-            return;
-        }
         let mut re_solve_needed = false;
         let constraints = self.sketch.constraints.clone();
         egui::Panel::right("Properties")
@@ -972,8 +975,43 @@ mod tests {
     }
 
     #[test]
-    fn menu_bar_is_horizontal_e2e() {
+    fn properties_panel_visible_in_orbit_mode_e2e() {
         let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.run();
+        // The right properties panel exists in 3D (orbit) mode too.
+        harness.get_by_label("Dimensions");
+    }
+
+    #[test]
+    fn panel_resize_drag_does_not_rotate_model_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.run();
+        let yaw0 = harness.state().camera.yaw;
+        // Drag on the Feature Tree panel's right edge (resize handle),
+        // well outside the viewport.
+        // Drag the panel's resize handle at its right edge (~119px), not
+        // the viewport: press INSIDE the panel and drag out over it.
+        harness.drag_at(egui::Pos2::new(60.0, 400.0));
+        harness.run_steps(2);
+        harness.hover_at(egui::Pos2::new(90.0, 400.0));
+        harness.run_steps(2);
+        harness.drop_at(egui::Pos2::new(90.0, 400.0));
+        harness.run();
+        let yaw1 = harness.state().camera.yaw;
+        assert!(
+            (yaw0 - yaw1).abs() < 1e-4,
+            "panel resize rotated the model: {yaw0} -> {yaw1}"
+        );
+    }
+
+    #[test]
+    fn menu_bar_is_horizontal_e2e() {        let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(1024.0, 768.0))
             .wgpu()
             .build_eframe(|_cc| ViewApp::default());
@@ -1414,22 +1452,28 @@ impl eframe::App for ViewApp {
         let mut released = false;
         let mut down = false;
         let mut release_screen: Option<egui::Pos2> = None;
+        let mut hover_screen: Option<egui::Pos2> = None;
         ui.ctx().input(|i| {
             let p = &i.pointer;
             down = p.primary_down();
             press_started = down && !self.was_primary_down;
             released = !down && self.was_primary_down;
+            hover_screen = p.hover_pos();
             if released {
                 release_screen = p.hover_pos();
             }
+            // Orbit only when the drag started inside the viewport: a drag
+            // that began on a panel (resize handle, tree row) is that
+            // panel's gesture, not a camera rotation.
             if self.mode == Mode::Orbit
                 && p.primary_down()
+                && self.viewport_drag
             {
                 let d = p.delta();
                 orbit = (d.x * 0.01, d.y * 0.01);
             }
             // Pan with middle/right-drag works in both modes.
-            if p.middle_down() || p.secondary_down() {
+            if (p.middle_down() || p.secondary_down()) && self.viewport_drag {
                 let d = p.delta();
                 pan = (d.x, d.y);
             } else {
@@ -1448,6 +1492,12 @@ impl eframe::App for ViewApp {
         self.camera.pan(pan.0 * 0.002, pan.1 * 0.002);
         self.camera.zoom(zoom);
         self.was_primary_down = down;
+        if press_started {
+            self.viewport_drag = hover_screen.is_some_and(|h| rect.contains(h));
+        }
+        if released {
+            self.viewport_drag = false;
+        }
 
         if cancelled {
             self.cancel_tool();
