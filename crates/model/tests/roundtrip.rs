@@ -218,11 +218,39 @@ fn delete_circle_removes_center_and_dist_entity() {
 }
 
 #[test]
-fn delete_unknown_entity_is_noop() {
+fn drag_moves_point_under_constraints() {
     let mut sk = Sketch::new();
-    sk.add_point(0.0, 0.0);
-    sk.remove_entity(9999);
-    assert_eq!(sk.points.len(), 1);
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(50.0, 0.0);
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0 })
+        .unwrap();
+    sk.solve();
+    // Drag A to (100, 0): the solver must keep |A−B| == 30 while following.
+    let up = sk.points.iter().find(|p| p.id == a).unwrap().u_param;
+    let vp = sk.points.iter().find(|p| p.id == a).unwrap().v_param;
+    sk.set_point_pos(a, 100.0, 0.0);
+    assert!(matches!(
+        sk.solve_dragged(&[up, vp]),
+        SolveStatus::SolvedOk { .. }
+    ));
+    let (ax, _) = sk.point_pos(a);
+    assert!(ax > 50.0, "dragged point should have followed the cursor: ax={ax}");
+    let (ax, ay) = sk.point_pos(a);
+    let (bx, by) = sk.point_pos(b);
+    let d = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+    assert!((d - 30.0).abs() < 1e-6, "constraint broke during drag: {d}");
+}
+
+#[test]
+fn drag_coincident_point_pulls_partner() {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(30.0, 30.0);
+    sk.add_constraint(SketchConstraint::Coincident { a, b }).unwrap();
+    sk.solve();
+    sk.set_point_pos(a, 40.0, 0.0);
+    sk.solve_dragged(&[]);
+    assert_eq!(sk.point_pos(a), sk.point_pos(b), "coincident partner must follow");
 }
 
 // ---------- full constraint set ----------

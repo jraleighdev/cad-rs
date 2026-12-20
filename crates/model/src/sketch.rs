@@ -169,6 +169,8 @@ pub struct Sketch {
     /// Indexes into `constraints` the solver blamed for the last failed
     /// solve; empty after a successful solve.
     pub failed_constraints: Vec<usize>,
+    /// Param handles marked dragged for the next solve (drag-to-solve).
+    dragged: Vec<u32>,
     next_point: u32,
     next_entity: u32,
     next_param: u32,
@@ -198,6 +200,7 @@ impl Sketch {
             constraints: Vec::new(),
             params: BTreeMap::new(),
             failed_constraints: Vec::new(),
+            dragged: Vec::new(),
             next_point: SKETCH_POINT_BASE,
             next_entity: SKETCH_ENTITY_BASE,
             next_param: SKETCH_PARAM_BASE,
@@ -452,11 +455,31 @@ impl Sketch {
         }
     }
 
+    /// Move a point to (u, v) without solving (drag start).
+    pub fn set_point_pos(&mut self, id: u32, u: f64, v: f64) {
+        if let Some(p) = self.points.iter().find(|p| p.id == id) {
+            self.params.insert(p.u_param, u);
+            self.params.insert(p.v_param, v);
+        }
+    }
+
+    /// Solve with the given params marked dragged: the solver favors them,
+    /// following the cursor while other constraints hold.
+    pub fn solve_dragged(&mut self, dragged: &[u32]) -> SolveStatus {
+        self.dragged = dragged.to_vec();
+        let status = self.solve();
+        self.dragged.clear();
+        status
+    }
+
     /// Convert to solver input, solve, write solved values back.
     pub fn solve(&mut self) -> SolveStatus {
         let mut sys = solver::System::new();
         for (h, v) in &self.params {
             sys.add_param(*h, *v);
+        }
+        for d in &self.dragged {
+            sys.mark_dragged(*d);
         }
         sys.add_point_3d(ORIGIN_POINT, 1, 1, 2, 3);
         sys.add_normal_3d(NORMAL_3D, 1, 4, 5, 6, 7);
@@ -480,8 +503,7 @@ impl Sketch {
         }
         for (idx, c) in self.constraints.iter().enumerate() {
             let handle = 1000 + idx as u32;
-            match *c {
-                SketchConstraint::Coincident { a, b } => {
+            match *c {                SketchConstraint::Coincident { a, b } => {
                     sys.add_constraint_coincident(handle, WORKPLANE, a, b)
                 }
                 SketchConstraint::Distance { a, b, value } => {

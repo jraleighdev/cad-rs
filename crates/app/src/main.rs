@@ -51,6 +51,11 @@ struct ViewApp {
     selected: Option<Selection>,
     /// Second line of a pair selection (for parallel/perpendicular/...).
     selected_extra: Option<Selection>,
+    /// Point being dragged (drag-to-solve).
+    dragging: Option<u32>,
+    /// Whether the current pointer press has moved beyond click distance.
+    drag_moved: bool,
+    was_primary_down: bool,
     last_status: Option<model::SolveStatus>,
 }
 
@@ -254,6 +259,52 @@ impl ViewApp {
         self.selected = None;
         self.selected_extra = None;
         self.re_solve();
+    }
+
+    /// Begin a drag if the press is near a sketch point (not the origin).
+    fn pointer_press(&mut self, pos: (f64, f64)) {
+        const GRAB: f64 = 4.0; // mm
+        self.dragging = self
+            .sketch
+            .points
+            .iter()
+            .filter(|p| {
+                let (x, y) = self.sketch.point_pos(p.id);
+                ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt() <= GRAB
+            })
+            .map(|p| p.id)
+            .min_by_key(|id| {
+                let (x, y) = self.sketch.point_pos(*id);
+                ((x - pos.0).powi(2) + (y - pos.1).powi(2)) as i64
+            });
+        self.drag_moved = self.dragging.is_some();
+        if self.dragging.is_some() {
+            self.selected = None;
+            self.selected_extra = None;
+        }
+    }
+
+    /// Pointer motion while dragging: re-solve with the point at the cursor.
+    fn pointer_move(&mut self, pos: (f64, f64)) {
+        if let Some(id) = self.dragging {
+            self.drag_moved = true;
+            self.sketch.set_point_pos(id, pos.0, pos.1);
+            let up = self
+                .sketch
+                .points
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| (p.u_param, p.v_param))
+                .unwrap_or((0, 0));
+            self.last_status = Some(self.sketch.solve_dragged(&[up.0, up.1]));
+            self.sketch_dirty = true;
+        }
+    }
+
+    /// Pointer release ends a drag. A release without movement was a plain
+    /// click on a point; the egui click path handles selection.
+    fn pointer_release(&mut self) {
+        self.dragging = None;
     }
 
     /// Select the nearest line/circle within a small plane distance.
@@ -611,6 +662,47 @@ mod tests {
     }
 
     #[test]
+    fn drag_point_moves_it_live() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        app.tool = Tool::None;
+        // Press near the point begins a drag.
+        app.pointer_press((1.0, 0.5));
+        assert_eq!(app.dragging, Some(a));
+        // Motion updates the point and re-solves.
+        app.pointer_move((30.0, 0.0));
+        assert_eq!(app.sketch.point_pos(a).0, 30.0);
+        // Release ends the drag.
+        app.pointer_release();
+        assert_eq!(app.dragging, None);
+    }
+    #[test]
+    fn drag_does_not_select() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.sketch.add_line(a, b);
+        app.tool = Tool::None;
+        app.pointer_press((0.0, 0.0));
+        app.pointer_move((20.0, 0.0));
+        app.pointer_release();
+        // A drag must not be treated as a click on the line.
+        assert_eq!(app.selected, None);
+    }
+
+    #[test]
+    fn drag_starts_only_near_points() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.sketch.add_point(0.0, 0.0);
+        app.tool = Tool::None;
+        app.pointer_press((50.0, 50.0));
+        assert_eq!(app.dragging, None);
+    }
+
+    #[test]
     fn status_text_is_compact_and_warns() {
         use model::SolveStatus;
         assert_eq!(status_text(None), "");
@@ -939,8 +1031,14 @@ impl eframe::App for ViewApp {
         let mut cancelled = false;
         let mut delete_requested = false;
         let mut cursor_plane: Option<(f64, f64)> = None;
+        let mut press_started = false;
+        let mut released = false;
+        let mut down = false;
         ui.ctx().input(|i| {
             let p = &i.pointer;
+            down = p.primary_down();
+            press_started = down && !self.was_primary_down;
+            released = !down && self.was_primary_down;
             if self.mode == Mode::Orbit
                 && p.primary_down()
             {
@@ -966,6 +1064,7 @@ impl eframe::App for ViewApp {
         self.camera.orbit(orbit.0, orbit.1);
         self.camera.pan(pan.0 * 0.002, pan.1 * 0.002);
         self.camera.zoom(zoom);
+        self.was_primary_down = down;
 
         if cancelled {
             self.cancel_tool();
@@ -976,9 +1075,9 @@ impl eframe::App for ViewApp {
         }
 
         // Current cursor position on the sketch plane, for rubber-band
-        // previews (needs the camera AFTER pan/zoom above).
+        // previews and point dragging (needs the camera AFTER pan/zoom above).
         if self.mode == Mode::Sketch
-            && self.tool != Tool::None
+            && (self.tool != Tool::None || self.dragging.is_some())
             && let Some(hover) = ui.ctx().input(|i| i.pointer.hover_pos())
             && rect.contains(hover)
         {
@@ -990,8 +1089,28 @@ impl eframe::App for ViewApp {
             cursor_plane = ray_plane_uv(origin, dir, self.sketch.plane);
         }
 
+        // Drag-to-solve: press near a point grabs it; motion re-solves with
+        // that param marked dragged; release ends the drag.
+        if self.mode == Mode::Sketch && self.tool == Tool::None {
+            if press_started
+                && let Some(plane_pos) = cursor_plane
+            {
+                self.pointer_press(plane_pos);
+            }
+            if self.dragging.is_some() {
+                if let Some(plane_pos) = cursor_plane {
+                    self.pointer_move(plane_pos);
+                }
+                if released {
+                    self.pointer_release();
+                    self.drag_moved = false;
+                }
+            }
+        }
+
         if viewport.clicked()
             && click_routes_to_sketch(self.mode)
+            && !self.drag_moved
             && let Some(screen_pos) = viewport.hover_pos()
         {
             let ndc = glam::Vec2::new(
