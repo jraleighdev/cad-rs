@@ -576,28 +576,39 @@ impl ViewApp {
     /// Menus: File (export/quit), Edit, Sketch. The two *_menu_items
     /// helpers keep the items and the tests in lockstep.
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("File", |ui| {
-            if ui.button("Export STL…").clicked() {
-                self.export_stl_dialog();
-            }
-            if ui.button("Quit").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
-        ui.menu_button("Edit", |ui| {
-            for item in edit_menu_items() {
-                let resp = ui.add_enabled(!self.selected.is_empty(), egui::Button::new(item));
-                if resp.clicked() {
-                    self.delete_selected();
+        ui.horizontal(|ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Export STL…").clicked() {
+                    self.export_stl_dialog();
                 }
-            }
-        });
-        ui.menu_button("Sketch", |ui| {
-            for item in sketch_menu_items() {
-                if ui.button(item).clicked() {
-                    self.sketch_menu_action(item);
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-            }
+            });
+            ui.menu_button("Edit", |ui| {
+                for item in edit_menu_items() {
+                    let resp = ui.add_enabled(!self.selected.is_empty(), egui::Button::new(item));
+                    if resp.clicked() {
+                        self.delete_selected();
+                    }
+                }
+            });
+            ui.menu_button("Sketch", |ui| {
+                for item in sketch_menu_items() {
+                    if ui.button(item).clicked() {
+                        self.sketch_menu_action(item);
+                    }
+                }
+            });
+        });
+    }
+
+    /// Top bars: menu row + toolbar row in one top panel, so they run
+    /// horizontally across the top instead of stacking vertically.
+    fn top_bars(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("Menu").show(ui, |ui| {
+            self.menu_bar(ui);
+            self.toolbar(ui);
         });
     }
 
@@ -961,8 +972,29 @@ mod tests {
     }
 
     #[test]
-    fn shell_panels_render_and_tree_click_enters_sketch_e2e() {
+    fn menu_bar_is_horizontal_e2e() {
         let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.run();
+        // File, Edit and Sketch must share one row (a horizontal menu bar).
+        let y_of = |label: &str| {
+            use egui_kittest::kittest::NodeT as _;
+            let r = harness
+                .get_by_label(label)
+                .accesskit_node()
+                .bounding_box()
+                .unwrap_or_else(|| panic!("no bounding box for {label}"));
+            let x = r.x0 + r.width() / 2.0;
+            r.y0 + r.height() / 2.0
+        };
+        let (fy, ey, sy) = (y_of("File"), y_of("Edit"), y_of("Sketch"));
+        assert!((fy - ey).abs() < 2.0, "File/Edit not on one row: {fy} vs {ey}");
+        assert!((fy - sy).abs() < 2.0, "File/Sketch not on one row: {fy} vs {sy}");
+    }
+    #[test]
+    fn shell_panels_render_and_tree_click_enters_sketch_e2e() {        let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(1024.0, 768.0))
             .wgpu()
             .build_eframe(|_cc| ViewApp::default());
@@ -1361,8 +1393,7 @@ impl eframe::App for ViewApp {
         );
         // All egui chrome comes first: the UI must work (and be testable)
         // even when the wgpu render state is unavailable.
-        self.menu_bar(ui);
-        self.toolbar(ui);
+        self.top_bars(ui);
         self.properties_panel(ui);
         self.feature_tree_panel(ui);
 
