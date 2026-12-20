@@ -360,3 +360,28 @@ fn angle_constraint_sets_angle_between_lines() {
     };
     assert!((ang - 45.0).abs() < 1e-6, "angle {ang}");
 }
+
+#[test]
+fn arc_solves_with_start_end_center() {
+    let mut sk = Sketch::new();
+    let c = sk.add_point(0.0, 0.0);
+    let a = sk.add_point(30.0, 0.0);
+    let b = sk.add_point(0.0, 30.0);
+    let arc = sk.add_arc(c, a, b);
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    // Geometry helper reads back the three defining points.
+    let (cc, pa, pb) = sk.arc_points(arc);
+    assert_eq!(cc, sk.point_pos(c));
+    assert_eq!(pa, sk.point_pos(a));
+    assert_eq!(pb, sk.point_pos(b));
+    // Radius comes from |start - center|; sweep is CCW in plane UV.
+    let ((cu, cv), (au, av), (bu, bv)) = sk.arc_points(arc);
+    let r = ((au - cu).powi(2) + (av - cv).powi(2)).sqrt();
+    assert!((r - 30.0).abs() < 1e-9);
+    let _ = (bu, bv);
+    // Dragging a point re-solves without error.
+    assert!(matches!(
+        sk.solve_dragged(&[c]),
+        SolveStatus::SolvedOk { .. }
+    ));
+}

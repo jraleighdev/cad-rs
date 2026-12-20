@@ -78,6 +78,7 @@ const E_NORMAL_IN_3D: i32 = 60000;
 const E_WORKPLANE: i32 = 80000;
 const E_LINE_SEGMENT: i32 = 80001;
 const E_CIRCLE: i32 = 80003;
+const E_ARC_OF_CIRCLE: i32 = 80004;
 const C_POINTS_COINCIDENT: i32 = 100000;
 const C_PT_PT_DISTANCE: i32 = 100001;
 const C_HORIZONTAL: i32 = 100019;
@@ -173,6 +174,23 @@ impl System {
         };
         e.point[0] = pta;
         e.point[1] = ptb;
+        self.entities.push(e);
+    }
+
+    /// Arc of circle: center/start/end points, CCW around `normal`'s UV.
+    /// Radius is implicit from the start point (solver convention).
+    pub fn add_arc(&mut self, h: u32, workplane: u32, normal: u32, center: u32, start: u32, end: u32) {
+        let mut e = SlvsEntity {
+            h,
+            group: 1,
+            kind: E_ARC_OF_CIRCLE,
+            wrkpl: workplane,
+            ..Default::default()
+        };
+        e.point[0] = center;
+        e.point[1] = start;
+        e.point[2] = end;
+        e.normal = normal;
         self.entities.push(e);
     }
 

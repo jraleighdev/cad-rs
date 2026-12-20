@@ -24,12 +24,17 @@ pub struct Point2 {
 pub enum SketchEntity {
     Line { id: u32, p1: u32, p2: u32 },
     Circle { id: u32, center: u32, radius_param: u32, dist_entity: u32 },
+    /// Arc of circle through `start` and `end`, swept CCW around `center`
+    /// in plane UV (SolveSpace convention); radius is |start − center|.
+    Arc { id: u32, center: u32, start: u32, end: u32 },
 }
 
 impl SketchEntity {
     pub fn id(&self) -> u32 {
         match self {
-            SketchEntity::Line { id, .. } | SketchEntity::Circle { id, .. } => *id,
+            SketchEntity::Line { id, .. }
+            | SketchEntity::Circle { id, .. }
+            | SketchEntity::Arc { id, .. } => *id,
         }
     }
 
@@ -37,6 +42,9 @@ impl SketchEntity {
         match self {
             SketchEntity::Line { p1, p2, .. } => *p1 == pid || *p2 == pid,
             SketchEntity::Circle { center, .. } => *center == pid,
+            SketchEntity::Arc { center, start, end, .. } => {
+                *center == pid || *start == pid || *end == pid
+            }
         }
     }
 }
@@ -251,6 +259,15 @@ impl Sketch {
         id
     }
 
+    /// Arc through `start` and `end`, CCW around `center` in plane UV.
+    /// The radius is implicit: |start − center| (solver convention).
+    pub fn add_arc(&mut self, center: u32, start: u32, end: u32) -> u32 {
+        let id = self.next_entity;
+        self.next_entity += 1;
+        self.entities.push(SketchEntity::Arc { id, center, start, end });
+        id
+    }
+
     /// Add a circle centered at an existing point with a free radius;
     /// returns its entity id.
     pub fn add_circle(&mut self, center: u32, radius: f64) -> u32 {
@@ -408,6 +425,11 @@ impl Sketch {
                         dead_points.push(p2);
                     }
                     SketchEntity::Circle { center, .. } => dead_points.push(center),
+                    SketchEntity::Arc { center, start, end, .. } => {
+                        dead_points.push(center);
+                        dead_points.push(start);
+                        dead_points.push(end);
+                    }
                 }
             }
             return;
@@ -455,6 +477,23 @@ impl Sketch {
         }
     }
 
+    /// The three defining points of an arc: (center, start, end).
+    pub fn arc_points(&self, id: u32) -> ((f64, f64), (f64, f64), (f64, f64)) {
+        let e = self
+            .entities
+            .iter()
+            .find(|e| matches!(e, SketchEntity::Arc { id: i, .. } if *i == id))
+            .expect("known arc id");
+        let SketchEntity::Arc { center, start, end, .. } = e else {
+            unreachable!()
+        };
+        (
+            self.point_pos(*center),
+            self.point_pos(*start),
+            self.point_pos(*end),
+        )
+    }
+
     /// Move a point to (u, v) without solving (drag start).
     pub fn set_point_pos(&mut self, id: u32, u: f64, v: f64) {
         if let Some(p) = self.points.iter().find(|p| p.id == id) {
@@ -498,6 +537,9 @@ impl Sketch {
                 } => {
                     sys.add_distance_entity(dist_entity, WORKPLANE, radius_param);
                     sys.add_circle(id, WORKPLANE, center, NORMAL_3D, dist_entity, radius_param);
+                }
+                SketchEntity::Arc { id, center, start, end } => {
+                    sys.add_arc(id, WORKPLANE, NORMAL_3D, center, start, end);
                 }
             }
         }
