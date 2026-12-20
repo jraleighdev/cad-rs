@@ -743,6 +743,7 @@ fn sketch_menu_items() -> Vec<&'static str> {
 
 /// Sketch-mode tools the toolbar offers; empty in orbit (3D) mode —
 /// the toolbar's context-awareness lives here and in its render guard.
+#[cfg(test)] // the toolbar's `if self.mode == Sketch` guard is the runtime side
 fn toolbar_tools(mode: Mode) -> Vec<&'static str> {
     match mode {
         Mode::Sketch => vec!["Line", "Circle", "Clear"],
