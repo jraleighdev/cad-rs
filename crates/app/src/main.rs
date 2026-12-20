@@ -604,16 +604,24 @@ impl ViewApp {
                 ((x - pos.0).powi(2) + (y - pos.1).powi(2)) as i64
             });
         self.drag_moved = self.dragging.is_some() || self.box_select.is_some();
-        if self.dragging.is_some() {
-            self.selected.clear();
-        } else if self.hover_target(pos).is_none() {
+        if self.dragging.is_none() && self.hover_target(pos).is_none() {
             self.box_select = Some((pos, pos));
         }
+        // The selection is NOT cleared on press: a press near a point is
+        // also a plain/Ctrl click candidate. It is adjusted on first
+        // movement instead (see pointer_move).
     }
 
     /// Pointer motion: point-drag re-solves live; box drag extends the box.
     fn pointer_move(&mut self, pos: (f64, f64)) {
         if let Some(id) = self.dragging {
+            if !self.drag_moved && !self.selected.contains(&Selection::Point(id)) {
+                // A drag that starts moving selects the dragged point,
+                // replacing any prior selection (the press itself never
+                // clears — that would break Ctrl multi-select).
+                self.selected.clear();
+                self.selected.push(Selection::Point(id));
+            }
             self.drag_moved = true;
             self.sketch.set_point_pos(id, pos.0, pos.1);
             let up = self
@@ -1868,6 +1876,31 @@ mod tests {
         assert_eq!(app.selected.len(), 1, "ctrl on empty space keeps selection");
         app.click((90.0, 90.0), false); // empty space, no ctrl
         assert!(app.selected.is_empty(), "plain empty click clears");
+    }
+
+    #[test]
+    fn ctrl_click_second_point_survives_press_path() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.tool = Tool::None;
+        // Ctrl-click the first point (plain click path).
+        app.click((0.0, 0.0), true);
+        assert_eq!(app.selected.len(), 1);
+        // Ctrl-click the second point through the REAL input path:
+        // press near it (starts a drag grab), release without moving,
+        // then the click fires.
+        app.pointer_press((50.0, 0.0));
+        app.pointer_release();
+        app.click((50.0, 0.0), true);
+        assert_eq!(
+            app.selected.len(),
+            2,
+            "press near the second point must not wipe the selection, selected={:?}",
+            app.selected
+        );
+        let _ = (a, b);
     }
 
     #[test]
