@@ -546,6 +546,32 @@ impl ViewApp {
         }
     }
 
+    /// Left feature-tree panel (placeholder: Part > Feature 1 > Sketch 1).
+    /// Shown in both modes — it's the part's index, not a sketch tool.
+    /// Clicking "Sketch 1" enters sketch mode on the current sketch.
+    fn feature_tree_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("Feature Tree")
+            .resizable(true)
+            .default_size(160.0)
+            .show(ui, |ui| {
+                ui.heading("Feature Tree");
+                for (i, row) in feature_tree_rows().into_iter().enumerate() {
+                    let label = "    ".repeat(i) + row;
+                    if ui
+                        .add(egui::Button::selectable(
+                            row == "Sketch 1" && self.mode == Mode::Sketch,
+                            label,
+                        ))
+                        .clicked()
+                        && row == "Sketch 1"
+                        && self.mode != Mode::Sketch
+                    {
+                        self.enter_sketch();
+                    }
+                }
+            });
+    }
+
     /// Menus: File (export/quit), Edit, Sketch. The two *_menu_items
     /// helpers keep the items and the tests in lockstep.
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -639,6 +665,146 @@ impl ViewApp {
                 }
             }
         });
+    }
+    /// Right properties panel (sketch mode only): the constraint list and
+    /// selection actions, body moved verbatim from the old Dimensions window.
+    fn properties_panel(&mut self, ui: &mut egui::Ui) {
+        if self.mode != Mode::Sketch {
+            return;
+        }
+        let mut re_solve_needed = false;
+        let constraints = self.sketch.constraints.clone();
+        egui::Panel::right("Properties")
+            .resizable(true)
+            .default_size(220.0)
+            .show(ui, |ui| {
+                ui.heading(properties_panel_title());
+
+                for (idx, c) in constraints.iter().enumerate() {
+                    let failed = self.sketch.failed_constraints.contains(&idx);
+                    ui.horizontal(|ui| {
+                        let idx = idx as u32;
+                        let mark = if failed { "⚠ " } else { "" };
+                        match *c {
+                            model::SketchConstraint::Distance { value, .. } => {
+                                ui.label(format!("{mark}dist"));
+                                let mut v = value.max(0.01);
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut v)
+                                            .speed(0.5)
+                                            .range(0.01..=f64::MAX),
+                                    )
+                                    .changed()
+                                {
+                                    let _ = self.sketch.set_dimension(idx, v);
+                                    re_solve_needed = true;
+                                }
+                            }
+                            model::SketchConstraint::Diameter { value, .. } => {
+                                ui.label(format!("{mark}⌀"));
+                                let mut v = value.max(0.01);
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut v)
+                                            .speed(0.5)
+                                            .range(0.01..=f64::MAX),
+                                    )
+                                    .changed()
+                                {
+                                    let _ = self.sketch.set_dimension(idx, v);
+                                    re_solve_needed = true;
+                                }
+                            }
+                            model::SketchConstraint::Coincident { .. } => {
+                                ui.label(format!("{mark}coincident"));
+                            }
+                            model::SketchConstraint::Horizontal { .. } => {
+                                ui.label(format!("{mark}horizontal"));
+                            }
+                            model::SketchConstraint::Vertical { .. } => {
+                                ui.label(format!("{mark}vertical"));
+                            }
+                            model::SketchConstraint::Parallel { .. } => {
+                                ui.label(format!("{mark}parallel"));
+                            }
+                            model::SketchConstraint::Perpendicular { .. } => {
+                                ui.label(format!("{mark}perpendicular"));
+                            }
+                            model::SketchConstraint::EqualLength { .. } => {
+                                ui.label(format!("{mark}equal length"));
+                            }
+                            model::SketchConstraint::Angle { degrees, .. } => {
+                                ui.label(format!("{mark}{:.0}°", degrees));
+                            }
+                            model::SketchConstraint::Tangent { .. } => {
+                                ui.label(format!("{mark}tangent"));
+                            }
+                        }
+                        if ui.button("✕").clicked() {
+                            self.sketch.remove_constraint(idx);
+                            re_solve_needed = true;
+                        }
+                    });
+                }
+                ui.separator();
+                let sel_label = match self.selected.len() {
+                    0 => "click an entity to select (or drag a box)",
+                    1 => match self.selected[0] {
+                        Selection::Line(_) => "line selected — H/V or Add Distance",
+                        Selection::Circle(_) => "circle selected — Add Diameter",
+                        Selection::Point(_) => "point selected — drag to move",
+                    },
+                    n if n >= 2 => "multiple selected — box or click to change",
+                    _ => "click an entity to select",
+                };
+                ui.label(sel_label);
+                if !self.constraints_for_selection().is_empty() {
+                    ui.horizontal(|ui| {
+                        for c in self.constraints_for_selection() {
+                            let label = match c {
+                                model::SketchConstraint::Horizontal { .. } => "H".to_string(),
+                                model::SketchConstraint::Vertical { .. } => "V".to_string(),
+                                model::SketchConstraint::Parallel { .. } => "∥".to_string(),
+                                model::SketchConstraint::Perpendicular { .. } => "⊥".to_string(),
+                                model::SketchConstraint::EqualLength { .. } => "=".to_string(),
+                                model::SketchConstraint::Angle { degrees, .. } => {
+                                    format!("{:.0}°", degrees)
+                                }
+                                _ => continue,
+                            };
+                            if ui.button(label).clicked() {
+                                let _ = self.sketch.add_constraint(c);
+                                re_solve_needed = true;
+                            }
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if !self.selected.is_empty() && ui.button("Add Dimension").clicked() {
+                        self.add_dimension_to_selection();
+                        re_solve_needed = true;
+                    }
+                    if !self.selected.is_empty() && ui.button("Delete").clicked() {
+                        self.delete_selected();
+                        re_solve_needed = true;
+                    }
+                });
+                ui.separator();
+                ui.label(match self.last_status {
+                    Some(model::SolveStatus::SolvedOk { dof }) => {
+                        format!("OK — {dof} degrees of freedom left")
+                    }
+                    Some(model::SolveStatus::RedundantOk) => "OK (redundant constraints)".to_string(),
+                    Some(model::SolveStatus::Inconsistent) => "⚠ inconsistent constraints".to_string(),
+                    Some(model::SolveStatus::DidntConverge) => "⚠ did not converge".to_string(),
+                    Some(model::SolveStatus::TooManyUnknowns) => "⚠ too many unknowns".to_string(),
+                    None => "no sketch edits yet".to_string(),
+                });
+            });
+        if re_solve_needed {
+            self.re_solve();
+        }
     }
 }
 
@@ -737,6 +903,12 @@ fn properties_panel_title() -> &'static str {
     "Dimensions"
 }
 
+/// Feature-tree rows (placeholder until the document model lands):
+/// one part, one feature, the part's sketch.
+fn feature_tree_rows() -> Vec<&'static str> {
+    vec!["Part", "Feature 1", "Sketch 1"]
+}
+
 /// Menu item lists, shared by `menu_bar` and the tests.
 fn edit_menu_items() -> Vec<&'static str> {
     vec!["Delete selected"]
@@ -780,6 +952,11 @@ mod tests {
     fn properties_panel_heading_is_dimensions() {
         // The panel's title text, rendered as a fixed right panel (not a window).
         assert_eq!(properties_panel_title(), "Dimensions");
+    }
+
+    #[test]
+    fn feature_tree_shows_part_feature_sketch() {
+        assert_eq!(feature_tree_rows(), vec!["Part", "Feature 1", "Sketch 1"]);
     }
 
     #[test]
@@ -1168,144 +1345,8 @@ impl eframe::App for ViewApp {
         // even when the wgpu render state is unavailable.
         self.menu_bar(ui);
         self.toolbar(ui);
-
-        // Properties panel (sketch mode only): fixed right side panel,
-        // body moved verbatim from the old floating Dimensions window.
-        if self.mode == Mode::Sketch {
-            let mut re_solve_needed = false;
-            let constraints = self.sketch.constraints.clone();
-            egui::Panel::right("Properties")
-                .resizable(true)
-                .default_size(220.0)
-                .show(ui, |ui| {
-                    ui.heading(properties_panel_title());
-
-                    for (idx, c) in constraints.iter().enumerate() {
-                        let failed = self.sketch.failed_constraints.contains(&idx);
-                        ui.horizontal(|ui| {
-                            let idx = idx as u32;
-                            let mark = if failed { "⚠ " } else { "" };
-                            match *c {
-                                model::SketchConstraint::Distance { value, .. } => {
-                                    ui.label(format!("{mark}dist"));
-                                    let mut v = value.max(0.01);
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut v)
-                                                .speed(0.5)
-                                                .range(0.01..=f64::MAX),
-                                        )
-                                        .changed()
-                                    {
-                                        let _ = self.sketch.set_dimension(idx, v);
-                                        re_solve_needed = true;
-                                    }
-                                }
-                                model::SketchConstraint::Diameter { value, .. } => {
-                                    ui.label(format!("{mark}⌀"));
-                                    let mut v = value.max(0.01);
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut v)
-                                                .speed(0.5)
-                                                .range(0.01..=f64::MAX),
-                                        )
-                                        .changed()
-                                    {
-                                        let _ = self.sketch.set_dimension(idx, v);
-                                        re_solve_needed = true;
-                                    }
-                                }
-                                model::SketchConstraint::Coincident { .. } => {
-                                    ui.label(format!("{mark}coincident"));
-                                }
-                                model::SketchConstraint::Horizontal { .. } => {
-                                    ui.label(format!("{mark}horizontal"));
-                                }
-                                model::SketchConstraint::Vertical { .. } => {
-                                    ui.label(format!("{mark}vertical"));
-                                }
-                                model::SketchConstraint::Parallel { .. } => {
-                                    ui.label(format!("{mark}parallel"));
-                                }
-                                model::SketchConstraint::Perpendicular { .. } => {
-                                    ui.label(format!("{mark}perpendicular"));
-                                }
-                                model::SketchConstraint::EqualLength { .. } => {
-                                    ui.label(format!("{mark}equal length"));
-                                }
-                                model::SketchConstraint::Angle { degrees, .. } => {
-                                    ui.label(format!("{mark}{:.0}°", degrees));
-                                }
-                                model::SketchConstraint::Tangent { .. } => {
-                                    ui.label(format!("{mark}tangent"));
-                                }
-                            }
-                            if ui.button("✕").clicked() {
-                                self.sketch.remove_constraint(idx);
-                                re_solve_needed = true;
-                            }
-                        });
-                    }
-                    ui.separator();
-                    let sel_label = match self.selected.len() {
-                        0 => "click an entity to select (or drag a box)",
-                        1 => match self.selected[0] {
-                            Selection::Line(_) => "line selected — H/V or Add Distance",
-                            Selection::Circle(_) => "circle selected — Add Diameter",
-                            Selection::Point(_) => "point selected — drag to move",
-                        },
-                        n if n >= 2 => "multiple selected — box or click to change",
-                        _ => "click an entity to select",
-                    };
-                    ui.label(sel_label);
-                    if !self.constraints_for_selection().is_empty() {
-                        ui.horizontal(|ui| {
-                            for c in self.constraints_for_selection() {
-                                let label = match c {
-                                    model::SketchConstraint::Horizontal { .. } => "H".to_string(),
-                                    model::SketchConstraint::Vertical { .. } => "V".to_string(),
-                                    model::SketchConstraint::Parallel { .. } => "∥".to_string(),
-                                    model::SketchConstraint::Perpendicular { .. } => "⊥".to_string(),
-                                    model::SketchConstraint::EqualLength { .. } => "=".to_string(),
-                                    model::SketchConstraint::Angle { degrees, .. } => {
-                                        format!("{:.0}°", degrees)
-                                    }
-                                    _ => continue,
-                                };
-                                if ui.button(label).clicked() {
-                                    let _ = self.sketch.add_constraint(c);
-                                    re_solve_needed = true;
-                                }
-                            }
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        if !self.selected.is_empty() && ui.button("Add Dimension").clicked() {
-                            self.add_dimension_to_selection();
-                            re_solve_needed = true;
-                        }
-                        if !self.selected.is_empty() && ui.button("Delete").clicked() {
-                            self.delete_selected();
-                            re_solve_needed = true;
-                        }
-                    });
-                    ui.separator();
-                    ui.label(match self.last_status {
-                        Some(model::SolveStatus::SolvedOk { dof }) => {
-                            format!("OK — {dof} degrees of freedom left")
-                        }
-                        Some(model::SolveStatus::RedundantOk) => "OK (redundant constraints)".to_string(),
-                        Some(model::SolveStatus::Inconsistent) => "⚠ inconsistent constraints".to_string(),
-                        Some(model::SolveStatus::DidntConverge) => "⚠ did not converge".to_string(),
-                        Some(model::SolveStatus::TooManyUnknowns) => "⚠ too many unknowns".to_string(),
-                        None => "no sketch edits yet".to_string(),
-                    });
-                });
-            if re_solve_needed {
-                self.re_solve();
-            }
-        }
+        self.properties_panel(ui);
+        self.feature_tree_panel(ui);
 
         // Viewport click surface: takes the space BELOW the toolbar only, so
         // it never overlaps the toolbar, menu or windows — no arbitration
