@@ -27,6 +27,7 @@ enum Tool {
     Line,
     Circle,
     Rectangle,
+    Polygon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,6 +69,11 @@ struct ViewApp {
     /// The viewport surface rect as of last paint — the click surface
     /// pointer gestures are gated against.
     viewport_rect: Option<egui::Rect>,
+    /// Polygon tool state: first vertex, vertices placed so far, and the
+    /// (points, entities) lengths at start — Esc truncates back to it.
+    polygon_start: Option<u32>,
+    polygon_vertices: usize,
+    polygon_base: (usize, usize),
     last_status: Option<model::SolveStatus>,
 }
 
@@ -208,6 +214,20 @@ impl ViewApp {
                         segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
                     }
                 }
+                Tool::Polygon => {
+                    let wa = self.sketch.plane.to_world(pu, pv);
+                    let wb = self.sketch.plane.to_world(cu, cv);
+                    segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                    segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                    if let Some(start) = self.polygon_start
+                        && self.polygon_vertices >= 3
+                    {
+                        let (su, sv) = self.sketch.point_pos(start);
+                        let ws = self.sketch.plane.to_world(su, sv);
+                        segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                        segs.push([ws[0] as f32, ws[1] as f32, ws[2] as f32]);
+                    }
+                }
                 Tool::None => {}
             }
         }
@@ -234,8 +254,28 @@ impl ViewApp {
     }
 
     /// Clear the active tool and any in-progress chain (Esc / right-click).
+    /// Arm a drawing tool: clears chain state from any previous tool.
+    fn arm_tool(&mut self, tool: Tool) {
+        self.tool = tool;
+        self.sketch_last_point = None;
+        self.selected.clear();
+        self.polygon_start = None;
+        self.polygon_vertices = 0;
+        self.polygon_base = (0, 0);
+    }
+
     fn cancel_tool(&mut self) {
+        // An unfinished polygon's placed vertices/edges belong to the
+        // cancelled gesture — remove them.
+        if self.tool == Tool::Polygon && self.polygon_start.is_some() {
+            self.sketch.points.truncate(self.polygon_base.0);
+            self.sketch.entities.truncate(self.polygon_base.1);
+            self.re_solve();
+        }
         self.tool = Tool::None;
+        self.polygon_start = None;
+        self.polygon_vertices = 0;
+        self.polygon_base = (0, 0);
         self.sketch_last_point = None;
         self.selected.clear();
         self.hover = None;
@@ -296,6 +336,36 @@ impl ViewApp {
                     // One-shot: completed rectangle disarms.
                     self.tool = Tool::None;
                     self.re_solve();
+                }
+            }
+            Tool::Polygon => {
+                const CLOSE: f64 = 8.0; // mm — matches the hover radius
+                // Closing click: on/near the first vertex, with a real
+                // polygon (>= 3 vertices) placed.
+                if let (Some(start), Some(last)) = (self.polygon_start, self.sketch_last_point)
+                    && self.polygon_vertices >= 3
+                    && last != start
+                {
+                    let (su, sv) = self.sketch.point_pos(start);
+                    if ((pos.0 - su).powi(2) + (pos.1 - sv).powi(2)).sqrt() <= CLOSE {
+                        self.sketch.add_line(last, start);
+                        self.arm_tool(Tool::None);
+                        self.re_solve();
+                        return;
+                    }
+                }
+                if self.polygon_start.is_none() {
+                    self.polygon_base = (self.sketch.points.len(), self.sketch.entities.len());
+                    let p = self.sketch.add_point(pos.0, pos.1);
+                    self.polygon_start = Some(p);
+                    self.sketch_last_point = Some(p);
+                    self.polygon_vertices = 1;
+                } else {
+                    let a = self.sketch_last_point.take().unwrap();
+                    let b = self.sketch.add_point(pos.0, pos.1);
+                    self.sketch.add_line(a, b);
+                    self.sketch_last_point = Some(b);
+                    self.polygon_vertices += 1;
                 }
             }
             Tool::Circle => match self.sketch_last_point {
@@ -584,14 +654,13 @@ impl ViewApp {
     /// Sketch menu actions — identical to the toolbar buttons.
     fn sketch_menu_action(&mut self, item: &str) {
         match item {
-            "Line" | "Circle" | "Rectangle" => {
-                self.tool = match item {
+            "Line" | "Circle" | "Rectangle" | "Polygon" => {
+                self.arm_tool(match item {
                     "Line" => Tool::Line,
                     "Circle" => Tool::Circle,
-                    _ => Tool::Rectangle,
-                };
-                self.sketch_last_point = None;
-                self.selected.clear();
+                    "Rectangle" => Tool::Rectangle,
+                    _ => Tool::Polygon,
+                });
             }
             "Clear sketch" => {
                 self.sketch = model::Sketch::new();
@@ -698,22 +767,21 @@ impl ViewApp {
                 ui.separator();
                 let line_btn = egui::Button::new("Line").selected(self.tool == Tool::Line);
                 if ui.add(line_btn).clicked() {
-                    self.tool = Tool::Line;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
+                    self.arm_tool(Tool::Line);
                 }
                 let circle_btn = egui::Button::new("Circle").selected(self.tool == Tool::Circle);
                 if ui.add(circle_btn).clicked() {
-                    self.tool = Tool::Circle;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
+                    self.arm_tool(Tool::Circle);
                 }
                 let rect_btn =
                     egui::Button::new("Rect").selected(self.tool == Tool::Rectangle);
                 if ui.add(rect_btn).clicked() {
-                    self.tool = Tool::Rectangle;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
+                    self.arm_tool(Tool::Rectangle);
+                }
+                let poly_btn =
+                    egui::Button::new("Poly").selected(self.tool == Tool::Polygon);
+                if ui.add(poly_btn).clicked() {
+                    self.arm_tool(Tool::Polygon);
                 }
                 ui.separator();
                 ui.label("plane");
@@ -729,9 +797,7 @@ impl ViewApp {
                 }
                 if ui.button("Clear").clicked() {
                     self.sketch = model::Sketch::new();
-                    self.tool = Tool::None;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
+                    self.arm_tool(Tool::None);
                     self.hover = None;
                     self.last_status = None;
                     self.sketch_dirty = true;
@@ -1005,7 +1071,7 @@ fn edit_menu_items() -> Vec<&'static str> {
 }
 
 fn sketch_menu_items() -> Vec<&'static str> {
-    vec!["Line", "Circle", "Rectangle", "Clear sketch"]
+    vec!["Line", "Circle", "Rectangle", "Polygon", "Clear sketch"]
 }
 
 /// Sketch-mode tools the toolbar offers; empty in orbit (3D) mode —
@@ -1013,7 +1079,7 @@ fn sketch_menu_items() -> Vec<&'static str> {
 #[cfg(test)] // the toolbar's `if self.mode == Sketch` guard is the runtime side
 fn toolbar_tools(mode: Mode) -> Vec<&'static str> {
     match mode {
-        Mode::Sketch => vec!["Line", "Circle", "Rect", "Clear"],
+        Mode::Sketch => vec!["Line", "Circle", "Rect", "Poly", "Clear"],
         Mode::Orbit => vec![],
     }
 }
@@ -1035,7 +1101,7 @@ mod tests {
         let mut app = ViewApp::default();
         app.enter_sketch();
         assert_eq!(edit_menu_items(), vec!["Delete selected"]);
-        assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Rectangle", "Clear sketch"]);
+        assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Rectangle", "Polygon", "Clear sketch"]);
     }
 
     #[test]
@@ -1117,6 +1183,44 @@ mod tests {
         let app = harness.state();
         assert_eq!(app.sketch.entities.len(), 4, "two corner clicks → 4 edges");
         assert_eq!(app.tool, Tool::None, "tool disarmed after rectangle");
+    }
+
+    #[test]
+    fn polygon_tool_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Poly").click();
+        harness.run();
+        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(500.0, 200.0));
+        click(&mut harness, egui::Pos2::new(400.0, 380.0));
+        // Closing click back on the first vertex.
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.sketch.entities.len(), 3, "triangle: 3 edges");
+        assert_eq!(app.sketch.points.len(), 3);
+        assert_eq!(app.tool, Tool::None, "disarmed on close");
     }
 
     #[test]
@@ -1224,7 +1328,7 @@ mod tests {
         let mut app = ViewApp::default();
         app.enter_sketch();
         // Sketch mode: tool buttons offered.
-        assert_eq!(toolbar_tools(app.mode), vec!["Line", "Circle", "Rect", "Clear"]);
+        assert_eq!(toolbar_tools(app.mode), vec!["Line", "Circle", "Rect", "Poly", "Clear"]);
         // Orbit (3D) mode: no sketch tools.
         app.mode = Mode::Orbit;
         assert!(toolbar_tools(app.mode).is_empty());
@@ -1257,6 +1361,36 @@ mod tests {
         assert_eq!(h, 2, "two horizontal edges");
         assert_eq!(v, 2, "two vertical edges");
         // One-shot: tool disarms after completion.
+        assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
+    fn polygon_tool_closes_on_first_point_click() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Polygon;
+        app.sketch_click((10.0, 10.0)); // vertex 1
+        app.sketch_click((60.0, 10.0)); // vertex 2
+        app.sketch_click((35.0, 40.0)); // vertex 3
+        assert_eq!(app.sketch.entities.len(), 2, "open chain: n-1 edges");
+        assert_eq!(app.tool, Tool::Polygon, "stays armed until closed");
+        // Click back on the start point (within the 8 mm snap radius).
+        app.sketch_click((12.0, 11.0));
+        assert_eq!(app.sketch.entities.len(), 3, "closing edge added");
+        assert_eq!(app.sketch.points.len(), 3, "closing reuses the start point");
+        assert_eq!(app.tool, Tool::None, "disarms on close");
+    }
+
+    #[test]
+    fn polygon_tool_esc_cancels_and_undoes() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Polygon;
+        app.sketch_click((10.0, 10.0));
+        app.sketch_click((60.0, 10.0));
+        app.cancel_tool();
+        assert_eq!(app.sketch.points.len(), 0, "placed vertices removed");
+        assert_eq!(app.sketch.entities.len(), 0, "placed edges removed");
         assert_eq!(app.tool, Tool::None);
     }
 
