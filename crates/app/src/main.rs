@@ -398,9 +398,16 @@ impl ViewApp {
     }
 
     /// Handle a primary click in sketch mode at plane coordinates.
+    /// Tool drawing ignores Ctrl; selection uses it (multi-select add).
+    #[cfg(test)] // tests drive the tool path without a modifiers context
     fn sketch_click(&mut self, pos: (f64, f64)) {
+        self.click(pos, false);
+    }
+
+    /// Click with the Ctrl modifier state (multi-select).
+    fn click(&mut self, pos: (f64, f64), ctrl: bool) {
         if self.tool == Tool::None {
-            self.try_select(pos);
+            self.try_select(pos, ctrl);
             self.sketch_dirty = true;
             return;
         }
@@ -644,14 +651,23 @@ impl ViewApp {
     }
 
     /// Click-select: same 8 mm radius as the hover preview.
-    fn try_select(&mut self, pos: (f64, f64)) {
+    /// Select at `pos`. Plain click replaces the selection (standard CAD
+    /// behavior); Ctrl+click adds to it, or removes if already selected.
+    fn try_select(&mut self, pos: (f64, f64), ctrl: bool) {
         if let Some(s) = self.hover_target(pos) {
             if let Some(i) = self.selected.iter().position(|x| *x == s) {
-                self.selected.remove(i);
+                // Ctrl-click toggles off; a plain click on an
+                // already-selected item keeps it selected.
+                if ctrl {
+                    self.selected.remove(i);
+                }
+            } else if ctrl {
+                self.selected.push(s);
             } else {
+                self.selected.clear();
                 self.selected.push(s);
             }
-        } else {
+        } else if !ctrl {
             self.selected.clear();
         }
         self.sketch_dirty = true;
@@ -1809,6 +1825,52 @@ mod tests {
     }
 
     #[test]
+    fn plain_click_replaces_selection() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.sketch.add_line(a, b);
+        app.tool = Tool::None;
+        app.click((10.0, 0.0), false); // near a
+        let sel_a = app.selected.clone();
+        assert!(!sel_a.is_empty(), "first click selects");
+        app.click((40.0, 0.0), false); // near b
+        assert_eq!(app.selected.len(), 1, "plain click replaces the selection");
+    }
+
+    #[test]
+    fn ctrl_click_adds_and_toggles() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.sketch.add_line(a, b);
+        app.tool = Tool::None;
+        app.click((0.0, 0.0), true); // add a (on the point)
+        assert_eq!(app.selected.len(), 1);
+        app.click((50.0, 0.0), true); // add b too (on the point)
+        assert_eq!(app.selected.len(), 2, "ctrl-click accumulates");
+        app.click((50.0, 0.0), true); // ctrl-click again removes
+        assert_eq!(app.selected.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_click_empty_space_keeps_selection() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.sketch.add_line(a, b);
+        app.tool = Tool::None;
+        app.click((10.0, 0.0), true);
+        app.click((90.0, 90.0), true); // empty space, ctrl held
+        assert_eq!(app.selected.len(), 1, "ctrl on empty space keeps selection");
+        app.click((90.0, 90.0), false); // empty space, no ctrl
+        assert!(app.selected.is_empty(), "plain empty click clears");
+    }
+
+    #[test]
     fn sketch_click_without_tool_selects() {
         let mut app = ViewApp::default();
         app.enter_sketch();
@@ -2204,8 +2266,10 @@ impl eframe::App for ViewApp {
         let mut down = false;
         let mut release_screen: Option<egui::Pos2> = None;
         let mut hover_screen: Option<egui::Pos2> = None;
+        let mut ctrl_down = false;
         ui.ctx().input(|i| {
             let p = &i.pointer;
+            ctrl_down = i.modifiers.ctrl;
             down = p.primary_down();
             press_started = down && !self.was_primary_down;
             released = !down && self.was_primary_down;
@@ -2375,13 +2439,6 @@ impl eframe::App for ViewApp {
         // that param marked dragged; release ends the drag. Box release is
         // separate — a box never sets `dragging`.
         if self.mode == Mode::Sketch && self.tool == Tool::None {
-            if std::env::var("CAD_DEBUG").is_ok() {
-                eprintln!(
-                    "DBG: press={press_started} released={released} down={down} cursor={cursor_plane:?} box={:?} drag={:?} hover={:?} mode={:?}",
-                    self.box_select, self.dragging,
-                    ui.ctx().input(|i| i.pointer.hover_pos()), self.mode
-                );
-            }
             if press_started
                 && let Some(plane_pos) = cursor_plane
             {
@@ -2427,7 +2484,7 @@ impl eframe::App for ViewApp {
             );
             let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
             if let Some(plane_pos) = ray_plane_uv(origin, dir, self.sketch.plane) {
-                self.sketch_click(plane_pos);
+                self.click(plane_pos, ctrl_down);
             }
         }
 
