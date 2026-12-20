@@ -741,6 +741,15 @@ fn sketch_menu_items() -> Vec<&'static str> {
     vec!["Line", "Circle", "Clear sketch"]
 }
 
+/// Sketch-mode tools the toolbar offers; empty in orbit (3D) mode —
+/// the toolbar's context-awareness lives here and in its render guard.
+fn toolbar_tools(mode: Mode) -> Vec<&'static str> {
+    match mode {
+        Mode::Sketch => vec!["Line", "Circle", "Clear"],
+        Mode::Orbit => vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,6 +768,17 @@ mod tests {
         app.enter_sketch();
         assert_eq!(edit_menu_items(), vec!["Delete selected"]);
         assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Clear sketch"]);
+    }
+
+    #[test]
+    fn toolbar_is_context_aware() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        // Sketch mode: tool buttons offered.
+        assert_eq!(toolbar_tools(app.mode), vec!["Line", "Circle", "Clear"]);
+        // Orbit (3D) mode: no sketch tools.
+        app.mode = Mode::Orbit;
+        assert!(toolbar_tools(app.mode).is_empty());
     }
 
     #[test]
