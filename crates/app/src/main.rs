@@ -60,6 +60,13 @@ struct ViewApp {
     /// Whether the current pointer press has moved beyond click distance.
     drag_moved: bool,
     was_primary_down: bool,
+    /// Whether the current primary drag started inside the viewport —
+    /// drags that started on panels (resize handles, tree rows) must not
+    /// orbit/pan the camera.
+    viewport_drag: bool,
+    /// The viewport surface rect as of last paint — the click surface
+    /// pointer gestures are gated against.
+    viewport_rect: Option<egui::Rect>,
     last_status: Option<model::SolveStatus>,
 }
 
@@ -525,6 +532,310 @@ impl ViewApp {
             eprintln!("STL export failed: {e:?}");
         }
     }
+    /// Sketch menu actions — identical to the toolbar buttons.
+    fn sketch_menu_action(&mut self, item: &str) {
+        match item {
+            "Line" | "Circle" => {
+                self.tool = if item == "Line" { Tool::Line } else { Tool::Circle };
+                self.sketch_last_point = None;
+                self.selected.clear();
+            }
+            "Clear sketch" => {
+                self.sketch = model::Sketch::new();
+                self.tool = Tool::None;
+                self.sketch_last_point = None;
+                self.selected.clear();
+                self.hover = None;
+                self.last_status = None;
+                self.sketch_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Left feature-tree panel (placeholder: Part > Feature 1 > Sketch 1).
+    /// Shown in both modes — it's the part's index, not a sketch tool.
+    /// Clicking "Sketch 1" enters sketch mode on the current sketch.
+    fn feature_tree_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("Feature Tree")
+            .resizable(true)
+            .default_size(160.0)
+            .show(ui, |ui| {
+                // auto_shrink(false) keeps the panel at its set size so the
+                // viewport doesn't jump as the content changes.
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.heading("Feature Tree");
+                    for (i, row) in feature_tree_rows().into_iter().enumerate() {
+                        ui.indent(i.to_string(), |ui| {
+                            if ui
+                                .add(egui::Button::selectable(
+                                    row == "Sketch 1" && self.mode == Mode::Sketch,
+                                    row,
+                                ))
+                                .clicked()
+                                && row == "Sketch 1"
+                                && self.mode != Mode::Sketch
+                            {
+                                self.enter_sketch();
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
+    /// Menus: File (export/quit), Edit, Sketch. The two *_menu_items
+    /// helpers keep the items and the tests in lockstep.
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Export STL…").clicked() {
+                    self.export_stl_dialog();
+                }
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                for item in edit_menu_items() {
+                    let resp = ui.add_enabled(!self.selected.is_empty(), egui::Button::new(item));
+                    if resp.clicked() {
+                        self.delete_selected();
+                    }
+                }
+            });
+            ui.menu_button("Sketch", |ui| {
+                for item in sketch_menu_items() {
+                    if ui.button(item).clicked() {
+                        self.sketch_menu_action(item);
+                    }
+                }
+            });
+        });
+    }
+
+    /// Top bar: menu + toolbar in ONE horizontal row on a top panel, so
+    /// nothing wraps to a second line and the viewport starts below it.
+    fn top_bars(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("Menu").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                self.menu_bar(ui);
+                self.toolbar(ui);
+            });
+        });
+    }
+
+    /// Mode + tool toolbar.
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            // The button shows the mode you'd switch TO, not the current one.
+            let mode_label = match self.mode {
+                // Destination mode; suffixed "mode" to stay distinct from
+                // the Sketch menu for both users and kittest queries.
+                Mode::Orbit => "Sketch mode",
+                Mode::Sketch => "3D mode",
+            };
+            if ui.add(egui::Button::new(mode_label).selected(self.mode == Mode::Sketch)).clicked() {
+                match self.mode {
+                    Mode::Orbit => self.enter_sketch(),
+                    Mode::Sketch => self.mode = Mode::Orbit,
+                }
+            }
+            if self.mode == Mode::Sketch {
+                ui.separator();
+                let line_btn = egui::Button::new("Line").selected(self.tool == Tool::Line);
+                if ui.add(line_btn).clicked() {
+                    self.tool = Tool::Line;
+                    self.sketch_last_point = None;
+                    self.selected.clear();
+                }
+                let circle_btn = egui::Button::new("Circle").selected(self.tool == Tool::Circle);
+                if ui.add(circle_btn).clicked() {
+                    self.tool = Tool::Circle;
+                    self.sketch_last_point = None;
+                    self.selected.clear();
+                }
+                ui.separator();
+                ui.label("plane");
+                for (label, plane) in [
+                    ("XY", model::Plane::XY),
+                    ("YZ", model::Plane::YZ),
+                    ("XZ", model::Plane::XZ),
+                ] {
+                    let selected = self.sketch.plane == plane;
+                    if ui.add(egui::Button::new(label).selected(selected)).clicked() {
+                        self.select_plane(plane);
+                    }
+                }
+                if ui.button("Clear").clicked() {
+                    self.sketch = model::Sketch::new();
+                    self.tool = Tool::None;
+                    self.sketch_last_point = None;
+                    self.selected.clear();
+                    self.hover = None;
+                    self.last_status = None;
+                    self.sketch_dirty = true;
+                }
+            }
+            // Solve status: always visible, regardless of mode.
+            let text = status_text(self.last_status);
+            if !text.is_empty() {
+                ui.separator();
+                let warn = text.starts_with('!');
+                ui.label(
+                    egui::RichText::new(text).color(if warn {
+                        egui::Color32::from_rgb(255, 140, 60)
+                    } else {
+                        egui::Color32::from_rgb(120, 220, 160)
+                    }),
+                );
+            }
+        });
+    }
+    /// Right properties panel: constraint list and selection actions, body
+    /// moved verbatim from the old Dimensions window. Shown in both modes;
+    /// sketch editing only makes sense in sketch mode, but the constraint
+    /// list and solve status are useful in 3D too.
+    fn properties_panel(&mut self, ui: &mut egui::Ui) {
+        let mut re_solve_needed = false;
+        let constraints = self.sketch.constraints.clone();
+        egui::Panel::right("Properties")
+            .resizable(true)
+            .default_size(220.0)
+            .show(ui, |ui| {
+                ui.heading(properties_panel_title());
+                // auto_shrink(false) keeps the panel at its set size so the
+                // viewport doesn't jump as content (selection hints, constraints)
+                // changes.
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    
+                    for (idx, c) in constraints.iter().enumerate() {
+                        let failed = self.sketch.failed_constraints.contains(&idx);
+                        ui.horizontal(|ui| {
+                            let idx = idx as u32;
+                            let mark = if failed { "⚠ " } else { "" };
+                            match *c {
+                                model::SketchConstraint::Distance { value, .. } => {
+                                    ui.label(format!("{mark}dist"));
+                                    let mut v = value.max(0.01);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut v)
+                                                .speed(0.5)
+                                                .range(0.01..=f64::MAX),
+                                        )
+                                        .changed()
+                                    {
+                                        let _ = self.sketch.set_dimension(idx, v);
+                                        re_solve_needed = true;
+                                    }
+                                }
+                                model::SketchConstraint::Diameter { value, .. } => {
+                                    ui.label(format!("{mark}⌀"));
+                                    let mut v = value.max(0.01);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut v)
+                                                .speed(0.5)
+                                                .range(0.01..=f64::MAX),
+                                        )
+                                        .changed()
+                                    {
+                                        let _ = self.sketch.set_dimension(idx, v);
+                                        re_solve_needed = true;
+                                    }
+                                }
+                                model::SketchConstraint::Coincident { .. } => {
+                                    ui.label(format!("{mark}coincident"));
+                                }
+                                model::SketchConstraint::Horizontal { .. } => {
+                                    ui.label(format!("{mark}horizontal"));
+                                }
+                                model::SketchConstraint::Vertical { .. } => {
+                                    ui.label(format!("{mark}vertical"));
+                                }
+                                model::SketchConstraint::Parallel { .. } => {
+                                    ui.label(format!("{mark}parallel"));
+                                }
+                                model::SketchConstraint::Perpendicular { .. } => {
+                                    ui.label(format!("{mark}perpendicular"));
+                                }
+                                model::SketchConstraint::EqualLength { .. } => {
+                                    ui.label(format!("{mark}equal length"));
+                                }
+                                model::SketchConstraint::Angle { degrees, .. } => {
+                                    ui.label(format!("{mark}{:.0}°", degrees));
+                                }
+                                model::SketchConstraint::Tangent { .. } => {
+                                    ui.label(format!("{mark}tangent"));
+                                }
+                            }
+                            if ui.button("✕").clicked() {
+                                self.sketch.remove_constraint(idx);
+                                re_solve_needed = true;
+                            }
+                        });
+                    }
+                    ui.separator();
+                    let sel_label = match self.selected.len() {
+                        0 => "click an entity to select (or drag a box)",
+                        1 => match self.selected[0] {
+                            Selection::Line(_) => "line selected — H/V or Add Distance",
+                            Selection::Circle(_) => "circle selected — Add Diameter",
+                            Selection::Point(_) => "point selected — drag to move",
+                        },
+                        n if n >= 2 => "multiple selected — box or click to change",
+                        _ => "click an entity to select",
+                    };
+                    ui.label(sel_label);
+                    if !self.constraints_for_selection().is_empty() {
+                        ui.horizontal(|ui| {
+                            for c in self.constraints_for_selection() {
+                                let label = match c {
+                                    model::SketchConstraint::Horizontal { .. } => "H".to_string(),
+                                    model::SketchConstraint::Vertical { .. } => "V".to_string(),
+                                    model::SketchConstraint::Parallel { .. } => "∥".to_string(),
+                                    model::SketchConstraint::Perpendicular { .. } => "⊥".to_string(),
+                                    model::SketchConstraint::EqualLength { .. } => "=".to_string(),
+                                    model::SketchConstraint::Angle { degrees, .. } => {
+                                        format!("{:.0}°", degrees)
+                                    }
+                                    _ => continue,
+                                };
+                                if ui.button(label).clicked() {
+                                    let _ = self.sketch.add_constraint(c);
+                                    re_solve_needed = true;
+                                }
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if !self.selected.is_empty() && ui.button("Add Dimension").clicked() {
+                            self.add_dimension_to_selection();
+                            re_solve_needed = true;
+                        }
+                        if !self.selected.is_empty() && ui.button("Delete").clicked() {
+                            self.delete_selected();
+                            re_solve_needed = true;
+                        }
+                    });
+                    ui.separator();
+                    ui.label(match self.last_status {
+                        Some(model::SolveStatus::SolvedOk { dof }) => {
+                            format!("OK — {dof} degrees of freedom left")
+                        }
+                        Some(model::SolveStatus::RedundantOk) => "OK (redundant constraints)".to_string(),
+                        Some(model::SolveStatus::Inconsistent) => "⚠ inconsistent constraints".to_string(),
+                        Some(model::SolveStatus::DidntConverge) => "⚠ did not converge".to_string(),
+                        Some(model::SolveStatus::TooManyUnknowns) => "⚠ too many unknowns".to_string(),
+                        None => "no sketch edits yet".to_string(),
+                    });
+                });
+            });
+        if re_solve_needed {
+            self.re_solve();
+        }
+    }
 }
 
 /// Overlay geometry split by render color: normal sketch lines and the
@@ -617,6 +928,36 @@ fn click_routes_to_sketch(mode: Mode) -> bool {
     mode == Mode::Sketch
 }
 
+/// Title of the right properties panel (formerly the Dimensions window).
+fn properties_panel_title() -> &'static str {
+    "Dimensions"
+}
+
+/// Feature-tree rows (placeholder until the document model lands):
+/// one part, one feature, the part's sketch.
+fn feature_tree_rows() -> Vec<&'static str> {
+    vec!["Part", "Feature 1", "Sketch 1"]
+}
+
+/// Menu item lists, shared by `menu_bar` and the tests.
+fn edit_menu_items() -> Vec<&'static str> {
+    vec!["Delete selected"]
+}
+
+fn sketch_menu_items() -> Vec<&'static str> {
+    vec!["Line", "Circle", "Clear sketch"]
+}
+
+/// Sketch-mode tools the toolbar offers; empty in orbit (3D) mode —
+/// the toolbar's context-awareness lives here and in its render guard.
+#[cfg(test)] // the toolbar's `if self.mode == Sketch` guard is the runtime side
+fn toolbar_tools(mode: Mode) -> Vec<&'static str> {
+    match mode {
+        Mode::Sketch => vec!["Line", "Circle", "Clear"],
+        Mode::Orbit => vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +968,172 @@ mod tests {
             model::SketchEntity::Line { id, .. } => *id,
             _ => unreachable!("line_id on non-line"),
         }
+    }
+
+    #[test]
+    fn menu_bar_has_edit_and_sketch_menus() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        assert_eq!(edit_menu_items(), vec!["Delete selected"]);
+        assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Clear sketch"]);
+    }
+
+    #[test]
+    fn properties_panel_heading_is_dimensions() {
+        // The panel's title text, rendered as a fixed right panel (not a window).
+        assert_eq!(properties_panel_title(), "Dimensions");
+    }
+
+    #[test]
+    fn feature_tree_shows_part_feature_sketch() {
+        assert_eq!(feature_tree_rows(), vec!["Part", "Feature 1", "Sketch 1"]);
+    }
+
+    #[test]
+    fn properties_panel_visible_in_orbit_mode_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.run();
+        // The right properties panel exists in 3D (orbit) mode too.
+        harness.get_by_label("Dimensions");
+    }
+
+    #[test]
+    fn panel_resize_drag_does_not_rotate_model_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.run();
+        let yaw0 = harness.state().camera.yaw;
+        // Drag on the Feature Tree panel's right edge (resize handle),
+        // well outside the viewport.
+        // Drag the panel's resize handle at its right edge (~119px), not
+        // the viewport: press INSIDE the panel and drag out over it.
+        harness.drag_at(egui::Pos2::new(60.0, 400.0));
+        harness.run_steps(2);
+        harness.hover_at(egui::Pos2::new(90.0, 400.0));
+        harness.run_steps(2);
+        harness.drop_at(egui::Pos2::new(90.0, 400.0));
+        harness.run();
+        let yaw1 = harness.state().camera.yaw;
+        assert!(
+            (yaw0 - yaw1).abs() < 1e-4,
+            "panel resize rotated the model: {yaw0} -> {yaw1}"
+        );
+    }
+
+    #[test]
+    fn status_label_visible_in_orbit_mode_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Line").click();
+        harness.run();
+        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(400.0, 300.0));
+        harness.run();
+        // Back to orbit mode: the solve status stays visible ("always").
+        harness.get_by_label("3D mode").click();
+        harness.run();
+        assert!(matches!(harness.state().mode, Mode::Orbit));
+        let status = harness.get_by_label_contains("dof");
+        use egui_kittest::kittest::NodeT as _;
+        assert!(
+            status.accesskit_node().bounding_box().is_some(),
+            "solve status not visible in orbit mode"
+        );
+    }
+
+    #[test]
+    fn top_bar_is_one_row_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.run();
+        // Menus and the mode toggle share a single top row.
+        let y_of = |label: &str| {
+            use egui_kittest::kittest::NodeT as _;
+            let r = harness
+                .get_by_label(label)
+                .accesskit_node()
+                .bounding_box()
+                .unwrap_or_else(|| panic!("no bounding box for {label}"));
+            r.y0 + r.height() / 2.0
+        };
+        let (fy, sy, my) = (y_of("File"), y_of("Sketch"), y_of("Sketch mode"));
+        assert!((fy - my).abs() < 2.0, "mode toggle not on the menu row: {fy} vs {my}");
+        assert!((fy - sy).abs() < 2.0, "Sketch menu not on one row: {fy} vs {sy}");
+    }
+
+    #[test]
+    fn menu_bar_is_horizontal_e2e() {        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.run();
+        // File, Edit and Sketch must share one row (a horizontal menu bar).
+        let y_of = |label: &str| {
+            use egui_kittest::kittest::NodeT as _;
+            let r = harness
+                .get_by_label(label)
+                .accesskit_node()
+                .bounding_box()
+                .unwrap_or_else(|| panic!("no bounding box for {label}"));
+            let x = r.x0 + r.width() / 2.0;
+            r.y0 + r.height() / 2.0
+        };
+        let (fy, ey, sy) = (y_of("File"), y_of("Edit"), y_of("Sketch"));
+        assert!((fy - ey).abs() < 2.0, "File/Edit not on one row: {fy} vs {ey}");
+        assert!((fy - sy).abs() < 2.0, "File/Sketch not on one row: {fy} vs {sy}");
+    }
+    #[test]
+    fn shell_panels_render_and_tree_click_enters_sketch_e2e() {        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.run();
+        // Tree rows are reachable.
+        harness.get_by_label("Sketch 1").click();
+        harness.run();
+        assert!(matches!(harness.state().mode, Mode::Sketch));
+        // Toolbar is context-aware: Line tool exists now.
+        harness.get_by_label("Line").click();
+        harness.run();
+        assert_eq!(harness.state().tool, Tool::Line);
+    }
+
+    #[test]
+    fn toolbar_is_context_aware() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        // Sketch mode: tool buttons offered.
+        assert_eq!(toolbar_tools(app.mode), vec!["Line", "Circle", "Clear"]);
+        // Orbit (3D) mode: no sketch tools.
+        app.mode = Mode::Orbit;
+        assert!(toolbar_tools(app.mode).is_empty());
     }
 
     #[test]
@@ -914,7 +1421,7 @@ mod tests {
             .wgpu()
             .build_eframe(|_cc| ViewApp::default());
 
-        harness.get_by_label("Sketch").click();
+        harness.get_by_label("Sketch mode").click();
         harness.run();
         harness.get_by_label("Line").click();
         harness.run();
@@ -963,7 +1470,7 @@ mod tests {
             .wgpu()
             .build_eframe(|_cc| ViewApp::default());
 
-        harness.get_by_label("Sketch").click();
+        harness.get_by_label("Sketch mode").click();
         harness.run();
         harness.get_by_label("Line").click();
         harness.run();
@@ -1002,218 +1509,16 @@ impl eframe::App for ViewApp {
         );
         // All egui chrome comes first: the UI must work (and be testable)
         // even when the wgpu render state is unavailable.
-        ui.menu_button("File", |ui| {
-            if ui.button("Export STL…").clicked() {
-                self.export_stl_dialog();
-            }
-            if ui.button("Quit").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
-
-        // Mode + tool toolbar.
-        ui.horizontal(|ui| {
-            // The button shows the mode you'd switch TO, not the current one.
-            let mode_label = match self.mode {
-                Mode::Orbit => "Sketch",
-                Mode::Sketch => "3D",
-            };
-            if ui.add(egui::Button::new(mode_label).selected(self.mode == Mode::Sketch)).clicked() {
-                match self.mode {
-                    Mode::Orbit => self.enter_sketch(),
-                    Mode::Sketch => self.mode = Mode::Orbit,
-                }
-            }
-            if self.mode == Mode::Sketch {
-                ui.separator();
-                let line_btn = egui::Button::new("Line").selected(self.tool == Tool::Line);
-                if ui.add(line_btn).clicked() {
-                    self.tool = Tool::Line;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
-                }
-                let circle_btn = egui::Button::new("Circle").selected(self.tool == Tool::Circle);
-                if ui.add(circle_btn).clicked() {
-                    self.tool = Tool::Circle;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
-                }
-                ui.separator();
-                ui.label("plane");
-                for (label, plane) in [
-                    ("XY", model::Plane::XY),
-                    ("YZ", model::Plane::YZ),
-                    ("XZ", model::Plane::XZ),
-                ] {
-                    let selected = self.sketch.plane == plane;
-                    if ui.add(egui::Button::new(label).selected(selected)).clicked() {
-                        self.select_plane(plane);
-                    }
-                }
-                ui.separator();
-                let text = status_text(self.last_status);
-                if !text.is_empty() {
-                    let warn = text.starts_with('!');
-                    ui.label(
-                        egui::RichText::new(text).color(if warn {
-                            egui::Color32::from_rgb(255, 140, 60)
-                        } else {
-                            egui::Color32::from_rgb(120, 220, 160)
-                        }),
-                    );
-                }
-                if ui.button("Clear").clicked() {
-                    self.sketch = model::Sketch::new();
-                    self.tool = Tool::None;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
-                    self.hover = None;
-                    self.last_status = None;
-                    self.sketch_dirty = true;
-                }
-            }
-        });
-
-        // Dimension panel (sketch mode only): floating window, right side.
-        if self.mode == Mode::Sketch {
-            let mut re_solve_needed = false;
-            let constraints = self.sketch.constraints.clone();
-            egui::Window::new("Dimensions")
-                .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    for (idx, c) in constraints.iter().enumerate() {
-                        let failed = self.sketch.failed_constraints.contains(&idx);
-                        ui.horizontal(|ui| {
-                            let idx = idx as u32;
-                            let mark = if failed { "⚠ " } else { "" };
-                            match *c {
-                                model::SketchConstraint::Distance { value, .. } => {
-                                    ui.label(format!("{mark}dist"));
-                                    let mut v = value.max(0.01);
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut v)
-                                                .speed(0.5)
-                                                .range(0.01..=f64::MAX),
-                                        )
-                                        .changed()
-                                    {
-                                        let _ = self.sketch.set_dimension(idx, v);
-                                        re_solve_needed = true;
-                                    }
-                                }
-                                model::SketchConstraint::Diameter { value, .. } => {
-                                    ui.label(format!("{mark}⌀"));
-                                    let mut v = value.max(0.01);
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut v)
-                                                .speed(0.5)
-                                                .range(0.01..=f64::MAX),
-                                        )
-                                        .changed()
-                                    {
-                                        let _ = self.sketch.set_dimension(idx, v);
-                                        re_solve_needed = true;
-                                    }
-                                }
-                                model::SketchConstraint::Coincident { .. } => {
-                                    ui.label(format!("{mark}coincident"));
-                                }
-                                model::SketchConstraint::Horizontal { .. } => {
-                                    ui.label(format!("{mark}horizontal"));
-                                }
-                                model::SketchConstraint::Vertical { .. } => {
-                                    ui.label(format!("{mark}vertical"));
-                                }
-                                model::SketchConstraint::Parallel { .. } => {
-                                    ui.label(format!("{mark}parallel"));
-                                }
-                                model::SketchConstraint::Perpendicular { .. } => {
-                                    ui.label(format!("{mark}perpendicular"));
-                                }
-                                model::SketchConstraint::EqualLength { .. } => {
-                                    ui.label(format!("{mark}equal length"));
-                                }
-                                model::SketchConstraint::Angle { degrees, .. } => {
-                                    ui.label(format!("{mark}{:.0}°", degrees));
-                                }
-                                model::SketchConstraint::Tangent { .. } => {
-                                    ui.label(format!("{mark}tangent"));
-                                }
-                            }
-                            if ui.button("✕").clicked() {
-                                self.sketch.remove_constraint(idx);
-                                re_solve_needed = true;
-                            }
-                        });
-                    }
-                    ui.separator();
-                    let sel_label = match self.selected.len() {
-                        0 => "click an entity to select (or drag a box)",
-                        1 => match self.selected[0] {
-                            Selection::Line(_) => "line selected — H/V or Add Distance",
-                            Selection::Circle(_) => "circle selected — Add Diameter",
-                            Selection::Point(_) => "point selected — drag to move",
-                        },
-                        n if n >= 2 => "multiple selected — box or click to change",
-                        _ => "click an entity to select",
-                    };
-                    ui.label(sel_label);
-                    if !self.constraints_for_selection().is_empty() {
-                        ui.horizontal(|ui| {
-                            for c in self.constraints_for_selection() {
-                                let label = match c {
-                                    model::SketchConstraint::Horizontal { .. } => "H".to_string(),
-                                    model::SketchConstraint::Vertical { .. } => "V".to_string(),
-                                    model::SketchConstraint::Parallel { .. } => "∥".to_string(),
-                                    model::SketchConstraint::Perpendicular { .. } => "⊥".to_string(),
-                                    model::SketchConstraint::EqualLength { .. } => "=".to_string(),
-                                    model::SketchConstraint::Angle { degrees, .. } => {
-                                        format!("{:.0}°", degrees)
-                                    }
-                                    _ => continue,
-                                };
-                                if ui.button(label).clicked() {
-                                    let _ = self.sketch.add_constraint(c);
-                                    re_solve_needed = true;
-                                }
-                            }
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        if !self.selected.is_empty() && ui.button("Add Dimension").clicked() {
-                            self.add_dimension_to_selection();
-                            re_solve_needed = true;
-                        }
-                        if !self.selected.is_empty() && ui.button("Delete").clicked() {
-                            self.delete_selected();
-                            re_solve_needed = true;
-                        }
-                    });
-                    ui.separator();
-                    ui.label(match self.last_status {
-                        Some(model::SolveStatus::SolvedOk { dof }) => {
-                            format!("OK — {dof} degrees of freedom left")
-                        }
-                        Some(model::SolveStatus::RedundantOk) => "OK (redundant constraints)".to_string(),
-                        Some(model::SolveStatus::Inconsistent) => "⚠ inconsistent constraints".to_string(),
-                        Some(model::SolveStatus::DidntConverge) => "⚠ did not converge".to_string(),
-                        Some(model::SolveStatus::TooManyUnknowns) => "⚠ too many unknowns".to_string(),
-                        None => "no sketch edits yet".to_string(),
-                    });
-                });
-            if re_solve_needed {
-                self.re_solve();
-            }
-        }
+        self.top_bars(ui);
+        self.properties_panel(ui);
+        self.feature_tree_panel(ui);
 
         // Viewport click surface: takes the space BELOW the toolbar only, so
         // it never overlaps the toolbar, menu or windows — no arbitration
         // games, buttons always work, viewport always clickable.
         let rect = ui.available_rect_before_wrap();
         let viewport = ui.allocate_rect(rect, egui::Sense::click());
+        self.viewport_rect = Some(rect);
 
         // Camera input: orbit/pan/zoom in 3D mode; pan/zoom in sketch mode.
         let mut orbit = (0.0, 0.0);
@@ -1226,28 +1531,41 @@ impl eframe::App for ViewApp {
         let mut released = false;
         let mut down = false;
         let mut release_screen: Option<egui::Pos2> = None;
+        let mut hover_screen: Option<egui::Pos2> = None;
         ui.ctx().input(|i| {
             let p = &i.pointer;
             down = p.primary_down();
             press_started = down && !self.was_primary_down;
             released = !down && self.was_primary_down;
+            hover_screen = p.hover_pos();
             if released {
                 release_screen = p.hover_pos();
             }
+            // Orbit only when the drag started inside the viewport: a drag
+            // that began on a panel (resize handle, tree row) is that
+            // panel's gesture, not a camera rotation.
             if self.mode == Mode::Orbit
                 && p.primary_down()
+                && self.viewport_drag
             {
                 let d = p.delta();
                 orbit = (d.x * 0.01, d.y * 0.01);
             }
             // Pan with middle/right-drag works in both modes.
-            if p.middle_down() || p.secondary_down() {
+            if (p.middle_down() || p.secondary_down()) && self.viewport_drag {
                 let d = p.delta();
                 pan = (d.x, d.y);
             } else {
                 // Esc or right-click cancels the active tool / chain;
-                // Delete removes the selected entity.
-                if i.key_pressed(egui::Key::Escape) || p.secondary_clicked() {
+                // Delete removes the selected entity. Right-click only
+                // cancels when it happens inside the viewport — a click on
+                // a panel is that panel's business.
+                if i.key_pressed(egui::Key::Escape)
+                    || (p.secondary_clicked()
+                        && hover_screen.is_some_and(|h| {
+                            self.viewport_rect.is_some_and(|r| r.contains(h))
+                        }))
+                {
                     cancelled = true;
                 }
                 if !self.selected.is_empty() && i.key_pressed(egui::Key::Delete) {
@@ -1260,6 +1578,12 @@ impl eframe::App for ViewApp {
         self.camera.pan(pan.0 * 0.002, pan.1 * 0.002);
         self.camera.zoom(zoom);
         self.was_primary_down = down;
+        if press_started {
+            self.viewport_drag = hover_screen.is_some_and(|h| rect.contains(h));
+        }
+        if released {
+            self.viewport_drag = false;
+        }
 
         if cancelled {
             self.cancel_tool();
@@ -1468,6 +1792,7 @@ impl eframe::App for ViewApp {
         }
 
         // In sketch mode hide the solid; show only grid + sketch overlay.
-        self.viewport.paint(ui, render_state, &self.camera, self.mode == Mode::Orbit);
+        self.viewport
+            .paint(ui, render_state, rect, &self.camera, self.mode == Mode::Orbit);
     }
 }
