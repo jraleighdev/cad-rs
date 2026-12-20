@@ -82,6 +82,9 @@ pub struct ViewportState {
     highlight_pipeline: wgpu::RenderPipeline,
     highlight_vb: wgpu::Buffer,
     highlight_count: u32,
+    hover_pipeline: wgpu::RenderPipeline,
+    hover_vb: wgpu::Buffer,
+    hover_count: u32,
     uploaded_version: u64,
 }
 
@@ -209,6 +212,16 @@ impl ViewportState {
             wgpu::CompareFunction::Always,
         );
 
+        let hover_pipeline = make_line_pipeline(device,
+            render_state,
+            &shader,
+            &pipeline_layout,
+            depth_format,
+            "hover pipeline",
+            "fs_hover",
+            wgpu::CompareFunction::Always,
+        );
+
         let empty = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("empty vb"),
             size: 1,
@@ -221,6 +234,7 @@ impl ViewportState {
             line_pipeline,
             sketch_pipeline,
             highlight_pipeline,
+            hover_pipeline,
             bind_group,
             uniform,
             mesh_vb: empty.clone(),
@@ -232,8 +246,10 @@ impl ViewportState {
             grid_count: 0,
             sketch_vb: empty.clone(),
             sketch_count: 0,
-            highlight_vb: empty,
+            highlight_vb: empty.clone(),
             highlight_count: 0,
+            hover_vb: empty,
+            hover_count: 0,
             uploaded_version: 0,
         }
     }
@@ -299,6 +315,15 @@ impl ViewportState {
             usage: wgpu::BufferUsages::VERTEX,
         });
         self.grid_count = segments.len() as u32;
+    }
+
+    fn upload_hover(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
+        self.hover_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hover vb"),
+            contents: bytemuck::cast_slice(segments),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.hover_count = segments.len() as u32;
     }
 
     fn upload_highlight(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
@@ -379,6 +404,11 @@ impl CallbackTrait for PaintJob {
             render_pass.set_vertex_buffer(0, state.highlight_vb.slice(..));
             render_pass.draw(0..state.highlight_count, 0..1);
         }
+        if state.hover_count > 0 {
+            render_pass.set_pipeline(&state.hover_pipeline);
+            render_pass.set_vertex_buffer(0, state.hover_vb.slice(..));
+            render_pass.draw(0..state.hover_count, 0..1);
+        }
     }
 }
 
@@ -436,6 +466,11 @@ fn fs_sketch(_in: LineOut) -> @location(0) vec4<f32> {
 fn fs_highlight(_in: LineOut) -> @location(0) vec4<f32> {
     return vec4<f32>(1.0, 0.65, 0.1, 1.0);
 }
+
+@fragment
+fn fs_hover(_in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.95, 0.95, 0.4, 1.0);
+}
 "#;
 
 /// Owns the GPU viewport and draws it inside a central panel each frame.
@@ -447,6 +482,7 @@ pub struct Viewport {
     pending_version: u64,
     pending_sketch: Option<Arc<Vec<[f32; 3]>>>,
     pending_highlight: Option<Arc<Vec<[f32; 3]>>>,
+    pending_hover: Option<Arc<Vec<[f32; 3]>>>,
     sketch_version: u64,
     pending_grid: Option<Arc<Vec<[f32; 3]>>>,
     grid_version: u64,
@@ -473,6 +509,12 @@ impl Viewport {
     pub fn set_sketch(&mut self, normal: Vec<[f32; 3]>, highlighted: Vec<[f32; 3]>) {
         self.pending_sketch = Some(Arc::new(normal));
         self.pending_highlight = Some(Arc::new(highlighted));
+        self.sketch_version += 1;
+    }
+
+    /// Swap in the hover overlay (world-space line-list segments).
+    pub fn set_hover(&mut self, segments: Vec<[f32; 3]>) {
+        self.pending_hover = Some(Arc::new(segments));
         self.sketch_version += 1;
     }
 
@@ -519,6 +561,9 @@ impl Viewport {
             }
             if let Some(hl) = self.pending_highlight.take() {
                 state.upload_highlight(&render_state.device, &hl);
+            }
+            if let Some(hv) = self.pending_hover.take() {
+                state.upload_hover(&render_state.device, &hv);
             }
             if let Some(g) = self.pending_grid.take() {
                 state.upload_grid(&render_state.device, &g);

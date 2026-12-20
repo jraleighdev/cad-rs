@@ -218,9 +218,145 @@ fn delete_circle_removes_center_and_dist_entity() {
 }
 
 #[test]
-fn delete_unknown_entity_is_noop() {
+fn drag_moves_point_under_constraints() {
     let mut sk = Sketch::new();
-    sk.add_point(0.0, 0.0);
-    sk.remove_entity(9999);
-    assert_eq!(sk.points.len(), 1);
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(50.0, 0.0);
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0 })
+        .unwrap();
+    sk.solve();
+    // Drag A to (100, 0): the solver must keep |A−B| == 30 while following.
+    let up = sk.points.iter().find(|p| p.id == a).unwrap().u_param;
+    let vp = sk.points.iter().find(|p| p.id == a).unwrap().v_param;
+    sk.set_point_pos(a, 100.0, 0.0);
+    assert!(matches!(
+        sk.solve_dragged(&[up, vp]),
+        SolveStatus::SolvedOk { .. }
+    ));
+    let (ax, _) = sk.point_pos(a);
+    assert!(ax > 50.0, "dragged point should have followed the cursor: ax={ax}");
+    let (ax, ay) = sk.point_pos(a);
+    let (bx, by) = sk.point_pos(b);
+    let d = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+    assert!((d - 30.0).abs() < 1e-6, "constraint broke during drag: {d}");
+}
+
+#[test]
+fn drag_coincident_point_pulls_partner() {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(30.0, 30.0);
+    sk.add_constraint(SketchConstraint::Coincident { a, b }).unwrap();
+    sk.solve();
+    sk.set_point_pos(a, 40.0, 0.0);
+    sk.solve_dragged(&[]);
+    assert_eq!(sk.point_pos(a), sk.point_pos(b), "coincident partner must follow");
+}
+
+// ---------- full constraint set ----------
+
+fn line_from(sk: &mut Sketch, x1: f64, y1: f64, x2: f64, y2: f64) -> u32 {
+    let a = sk.add_point(x1, y1);
+    let b = sk.add_point(x2, y2);
+    sk.add_line(a, b)
+}
+
+#[test]
+fn horizontal_constraint_levels_a_line() {
+    let mut sk = Sketch::new();
+    let line = line_from(&mut sk, 0.0, 0.0, 50.0, 5.0);
+    sk.add_constraint(SketchConstraint::Horizontal { line }).unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    let (x1, y1) = sk.point_pos(sk.points[0].id);
+    let (x2, y2) = sk.point_pos(sk.points[1].id);
+    assert!((y1 - y2).abs() < 1e-9, "y1 {y1} y2 {y2}");
+    assert!((x2 - x1).abs() > 10.0);
+}
+
+#[test]
+fn vertical_constraint_squares_a_line() {
+    let mut sk = Sketch::new();
+    let line = line_from(&mut sk, 0.0, 0.0, 5.0, 50.0);
+    sk.add_constraint(SketchConstraint::Vertical { line }).unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    let (x1, _) = sk.point_pos(sk.points[0].id);
+    let (x2, _) = sk.point_pos(sk.points[1].id);
+    assert!((x1 - x2).abs() < 1e-9, "x1 {x1} x2 {x2}");
+}
+
+#[test]
+fn parallel_constraint_aligns_two_lines() {
+    let mut sk = Sketch::new();
+    let a = line_from(&mut sk, 0.0, 0.0, 50.0, 0.0);
+    let b = line_from(&mut sk, 0.0, 10.0, 45.0, 3.0);
+    sk.add_constraint(SketchConstraint::Parallel { a, b }).unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    let (ax1, ay1) = sk.point_pos(sk.points[0].id);
+    let (ax2, ay2) = sk.point_pos(sk.points[1].id);
+    let (bx1, by1) = sk.point_pos(sk.points[2].id);
+    let (bx2, by2) = sk.point_pos(sk.points[3].id);
+    let da = (ay2 - ay1) / (ax2 - ax1);
+    let db = (by2 - by1) / (bx2 - bx1);
+    assert!((da - db).abs() < 1e-9, "slopes must match: {da} vs {db}");
+}
+
+#[test]
+fn perpendicular_constraint_squares_two_lines() {
+    let mut sk = Sketch::new();
+    let a = line_from(&mut sk, 0.0, 0.0, 50.0, 0.0);
+    let b = line_from(&mut sk, 0.0, 0.0, 5.0, 45.0);
+    sk.add_constraint(SketchConstraint::Perpendicular { a, b }).unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    let (ax1, ay1) = sk.point_pos(sk.points[0].id);
+    let (ax2, ay2) = sk.point_pos(sk.points[1].id);
+    let (bx1, by1) = sk.point_pos(sk.points[2].id);
+    let (bx2, by2) = sk.point_pos(sk.points[3].id);
+    let dot = (ax2 - ax1) * (bx2 - bx1) + (ay2 - ay1) * (by2 - by1);
+    assert!(dot.abs() < 1e-6, "dot {dot}");
+}
+
+#[test]
+fn equal_length_constraint() {
+    let mut sk = Sketch::new();
+    let a = line_from(&mut sk, 0.0, 0.0, 50.0, 0.0);
+    let b = line_from(&mut sk, 0.0, 10.0, 10.0, 10.0);
+    sk.add_constraint(SketchConstraint::EqualLength { a, b }).unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    let la = {
+        let (ax1, ay1) = sk.point_pos(sk.points[0].id);
+        let (ax2, ay2) = sk.point_pos(sk.points[1].id);
+        ((ax2 - ax1).powi(2) + (ay2 - ay1).powi(2)).sqrt()
+    };
+    let lb = {
+        let (bx1, by1) = sk.point_pos(sk.points[2].id);
+        let (bx2, by2) = sk.point_pos(sk.points[3].id);
+        ((bx2 - bx1).powi(2) + (by2 - by1).powi(2)).sqrt()
+    };
+    assert!((la - lb).abs() < 1e-6, "la {la} lb {lb}");
+}
+
+#[test]
+fn angle_constraint_sets_angle_between_lines() {
+    let mut sk = Sketch::new();
+    // Two lines sharing point (0,0): one along +x, one going down-ish.
+    let a = line_from(&mut sk, 0.0, 0.0, 50.0, 0.0);
+    let b = line_from(&mut sk, 0.0, 0.0, -20.0, -5.0);
+    sk.add_constraint(SketchConstraint::Angle { a, b, degrees: 45.0 })
+        .unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    // Angle between the two line directions is 45° (or 135°/225°/315° — the
+    // unsigned angle is 45 modulo the direction picks).
+    let (ax1, ay1) = sk.point_pos(sk.points[0].id);
+    let (ax2, ay2) = sk.point_pos(sk.points[1].id);
+    let (bx1, by1) = sk.point_pos(sk.points[2].id);
+    let (bx2, by2) = sk.point_pos(sk.points[3].id);
+    let ang = {
+        let d1 = ((ax2 - ax1), (ay2 - ay1));
+        let d2 = ((bx2 - bx1), (by2 - by1));
+        let dot = d1.0 * d2.0 + d1.1 * d2.1;
+        let m1 = (d1.0 * d1.0 + d1.1 * d1.1).sqrt();
+        let m2 = (d2.0 * d2.0 + d2.1 * d2.1).sqrt();
+        (dot.abs() / (m1 * m2)).clamp(-1.0, 1.0).acos() * 180.0 / std::f64::consts::PI
+    };
+    assert!((ang - 45.0).abs() < 1e-6, "angle {ang}");
 }

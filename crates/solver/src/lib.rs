@@ -80,7 +80,14 @@ const E_LINE_SEGMENT: i32 = 80001;
 const E_CIRCLE: i32 = 80003;
 const C_POINTS_COINCIDENT: i32 = 100000;
 const C_PT_PT_DISTANCE: i32 = 100001;
+const C_HORIZONTAL: i32 = 100019;
+const C_VERTICAL: i32 = 100020;
 const C_DIAMETER: i32 = 100021;
+const C_ANGLE: i32 = 100024;
+const C_PARALLEL: i32 = 100025;
+const C_PERPENDICULAR: i32 = 100026;
+const C_EQUAL_LENGTH_LINES: i32 = 100008;
+const C_CURVE_CURVE_TANGENT: i32 = 100032;
 
 unsafe extern "C" {
     fn Slvs_Solve(sys: *mut SlvsSystem, hg: u32);
@@ -244,6 +251,102 @@ impl System {
             kind: C_DIAMETER,
             entity_a: circle,
             val_a: value,
+            ..Default::default()
+        });
+    }
+
+    /// Horizontal/Vertical: `line`'s endpoints level in v (resp. u) within
+    /// the workplane.
+    pub fn add_constraint_horizontal(&mut self, h: u32, workplane: u32, line: u32) {
+        self.constraints.push(SlvsConstraint {
+            h,
+            group: 1,
+            kind: C_HORIZONTAL,
+            wrkpl: workplane,
+            entity_a: line,
+            ..Default::default()
+        });
+    }
+
+    pub fn add_constraint_vertical(&mut self, h: u32, workplane: u32, line: u32) {
+        self.constraints.push(SlvsConstraint {
+            h,
+            group: 1,
+            kind: C_VERTICAL,
+            wrkpl: workplane,
+            entity_a: line,
+            ..Default::default()
+        });
+    }
+
+    pub fn add_constraint_parallel(&mut self, h: u32, workplane: u32, a: u32, b: u32) {
+        self.constraints.push(SlvsConstraint {
+            h,
+            group: 1,
+            kind: C_PARALLEL,
+            wrkpl: workplane,
+            entity_a: a,
+            entity_b: b,
+            ..Default::default()
+        });
+    }
+
+    pub fn add_constraint_perpendicular(&mut self, h: u32, workplane: u32, a: u32, b: u32) {
+        self.constraints.push(SlvsConstraint {
+            h,
+            group: 1,
+            kind: C_PERPENDICULAR,
+            wrkpl: workplane,
+            entity_a: a,
+            entity_b: b,
+            ..Default::default()
+        });
+    }
+
+    pub fn add_constraint_equal_length(&mut self, h: u32, workplane: u32, a: u32, b: u32) {
+        self.constraints.push(SlvsConstraint {
+            h,
+            group: 1,
+            kind: C_EQUAL_LENGTH_LINES,
+            wrkpl: workplane,
+            entity_a: a,
+            entity_b: b,
+            ..Default::default()
+        });
+    }
+
+    /// Angle between two lines in degrees (valA semantics).
+    pub fn add_constraint_angle(&mut self, h: u32, workplane: u32, a: u32, b: u32, degrees: f64) {
+        self.constraints.push(SlvsConstraint {
+            h,
+            group: 1,
+            kind: C_ANGLE,
+            wrkpl: workplane,
+            val_a: degrees,
+            entity_a: a,
+            entity_b: b,
+            ..Default::default()
+        });
+    }
+
+    /// Two lines tangent at a shared endpoint (CURVE_CURVE_TANGENT).
+    pub fn add_constraint_tangent_lines(
+        &mut self,
+        h: u32,
+        workplane: u32,
+        a: u32,
+        b: u32,
+        shared_point: u32,
+    ) {
+        self.constraints.push(SlvsConstraint {
+            h,
+            group: 1,
+            kind: C_CURVE_CURVE_TANGENT,
+            wrkpl: workplane,
+            entity_a: a,
+            entity_b: b,
+            pt_a: shared_point,
+            pt_b: shared_point,
             ..Default::default()
         });
     }

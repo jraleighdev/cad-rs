@@ -41,11 +41,37 @@ impl SketchEntity {
     }
 }
 
+/// The endpoint shared by two lines, if they touch (for line-line tangency).
+fn shared_point_of(a: u32, b: u32, entities: &[SketchEntity]) -> Option<u32> {
+    let endpoints = |want: u32| -> Option<(u32, u32)> {
+        entities.iter().find_map(|e| match e {
+            SketchEntity::Line { id: i, p1, p2 } if *i == want => Some((*p1, *p2)),
+            _ => None,
+        })
+    };
+    let (a1, a2) = endpoints(a)?;
+    let (b1, b2) = endpoints(b)?;
+    if a1 == b1 || a1 == b2 {
+        Some(a1)
+    } else if a2 == b1 || a2 == b2 {
+        Some(a2)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SketchConstraint {
     Coincident { a: u32, b: u32 },
     Distance { a: u32, b: u32, value: f64 },
     Diameter { circle: u32, value: f64 },
+    Horizontal { line: u32 },
+    Vertical { line: u32 },
+    Parallel { a: u32, b: u32 },
+    Perpendicular { a: u32, b: u32 },
+    EqualLength { a: u32, b: u32 },
+    Angle { a: u32, b: u32, degrees: f64 },
+    Tangent { a: u32, b: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +169,8 @@ pub struct Sketch {
     /// Indexes into `constraints` the solver blamed for the last failed
     /// solve; empty after a successful solve.
     pub failed_constraints: Vec<usize>,
+    /// Param handles marked dragged for the next solve (drag-to-solve).
+    dragged: Vec<u32>,
     next_point: u32,
     next_entity: u32,
     next_param: u32,
@@ -172,6 +200,7 @@ impl Sketch {
             constraints: Vec::new(),
             params: BTreeMap::new(),
             failed_constraints: Vec::new(),
+            dragged: Vec::new(),
             next_point: SKETCH_POINT_BASE,
             next_entity: SKETCH_ENTITY_BASE,
             next_param: SKETCH_PARAM_BASE,
@@ -242,6 +271,11 @@ impl Sketch {
     /// Add a constraint; returns its index for `set_dimension`.
     pub fn add_constraint(&mut self, c: SketchConstraint) -> Result<u32, SketchError> {
         let known = |sk: &Self, p: u32| sk.point(p).is_some() || p == ORIGIN_POINT;
+        let known_line = |sk: &Self, e: u32| {
+            sk.entities
+                .iter()
+                .any(|ent| matches!(ent, SketchEntity::Line { id, .. } if *id == e))
+        };
         match c {
             SketchConstraint::Coincident { a, b } | SketchConstraint::Distance { a, b, .. } => {
                 if !(known(self, a) && known(self, b)) {
@@ -254,6 +288,20 @@ impl Sketch {
                     .iter()
                     .any(|e| matches!(e, SketchEntity::Circle { id, .. } if *id == circle))
                 {
+                    return Err(SketchError::UnknownEntity);
+                }
+            }
+            SketchConstraint::Horizontal { line } | SketchConstraint::Vertical { line } => {
+                if !known_line(self, line) {
+                    return Err(SketchError::UnknownEntity);
+                }
+            }
+            SketchConstraint::Parallel { a, b }
+            | SketchConstraint::Perpendicular { a, b }
+            | SketchConstraint::EqualLength { a, b }
+            | SketchConstraint::Angle { a, b, .. }
+            | SketchConstraint::Tangent { a, b } => {
+                if !(known_line(self, a) && known_line(self, b)) {
                     return Err(SketchError::UnknownEntity);
                 }
             }
@@ -273,7 +321,12 @@ impl Sketch {
                 *v = value;
                 Ok(())
             }
-            SketchConstraint::Coincident { .. } => Err(SketchError::UnknownConstraint),
+            SketchConstraint::Angle { degrees: v, .. } => {
+                *v = value;
+                Ok(())
+            }
+            // Not dimensionable: coincidence, orientation constraints, etc.
+            _ => Err(SketchError::UnknownConstraint),
         }
     }
 
@@ -322,6 +375,16 @@ impl Sketch {
                 !(gone_points.contains(&a) || gone_points.contains(&b))
             }
             SketchConstraint::Diameter { circle, .. } => !gone_entities.contains(&circle),
+            SketchConstraint::Horizontal { line } | SketchConstraint::Vertical { line } => {
+                !gone_entities.contains(&line)
+            }
+            SketchConstraint::Parallel { a, b }
+            | SketchConstraint::Perpendicular { a, b }
+            | SketchConstraint::EqualLength { a, b }
+            | SketchConstraint::Angle { a, b, .. }
+            | SketchConstraint::Tangent { a, b } => {
+                !(gone_entities.contains(&a) || gone_entities.contains(&b))
+            }
         });
     }
 
@@ -392,11 +455,31 @@ impl Sketch {
         }
     }
 
+    /// Move a point to (u, v) without solving (drag start).
+    pub fn set_point_pos(&mut self, id: u32, u: f64, v: f64) {
+        if let Some(p) = self.points.iter().find(|p| p.id == id) {
+            self.params.insert(p.u_param, u);
+            self.params.insert(p.v_param, v);
+        }
+    }
+
+    /// Solve with the given params marked dragged: the solver favors them,
+    /// following the cursor while other constraints hold.
+    pub fn solve_dragged(&mut self, dragged: &[u32]) -> SolveStatus {
+        self.dragged = dragged.to_vec();
+        let status = self.solve();
+        self.dragged.clear();
+        status
+    }
+
     /// Convert to solver input, solve, write solved values back.
     pub fn solve(&mut self) -> SolveStatus {
         let mut sys = solver::System::new();
         for (h, v) in &self.params {
             sys.add_param(*h, *v);
+        }
+        for d in &self.dragged {
+            sys.mark_dragged(*d);
         }
         sys.add_point_3d(ORIGIN_POINT, 1, 1, 2, 3);
         sys.add_normal_3d(NORMAL_3D, 1, 4, 5, 6, 7);
@@ -420,8 +503,7 @@ impl Sketch {
         }
         for (idx, c) in self.constraints.iter().enumerate() {
             let handle = 1000 + idx as u32;
-            match *c {
-                SketchConstraint::Coincident { a, b } => {
+            match *c {                SketchConstraint::Coincident { a, b } => {
                     sys.add_constraint_coincident(handle, WORKPLANE, a, b)
                 }
                 SketchConstraint::Distance { a, b, value } => {
@@ -429,6 +511,31 @@ impl Sketch {
                 }
                 SketchConstraint::Diameter { circle, value } => {
                     sys.add_constraint_diameter(handle, circle, value);
+                }
+                SketchConstraint::Horizontal { line } => {
+                    sys.add_constraint_horizontal(handle, WORKPLANE, line);
+                }
+                SketchConstraint::Vertical { line } => {
+                    sys.add_constraint_vertical(handle, WORKPLANE, line);
+                }
+                SketchConstraint::Parallel { a, b } => {
+                    sys.add_constraint_parallel(handle, WORKPLANE, a, b);
+                }
+                SketchConstraint::Perpendicular { a, b } => {
+                    sys.add_constraint_perpendicular(handle, WORKPLANE, a, b);
+                }
+                SketchConstraint::EqualLength { a, b } => {
+                    sys.add_constraint_equal_length(handle, WORKPLANE, a, b);
+                }
+                SketchConstraint::Angle { a, b, degrees } => {
+                    sys.add_constraint_angle(handle, WORKPLANE, a, b, degrees);
+                }
+                SketchConstraint::Tangent { a, b } => {
+                    // Lines must share an endpoint for line-line tangency;
+                    // a sketch missing it can't express the constraint.
+                    if let Some(shared) = shared_point_of(a, b, &self.entities) {
+                        sys.add_constraint_tangent_lines(handle, WORKPLANE, a, b, shared);
+                    }
                 }
             }
         }

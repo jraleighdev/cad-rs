@@ -32,6 +32,7 @@ enum Tool {
 enum Selection {
     Line(u32),
     Circle(u32),
+    Point(u32),
 }
 
 #[derive(Default)]
@@ -48,7 +49,17 @@ struct ViewApp {
     sketch_last_point: Option<u32>,
     /// Last drawn grid: (plane, center u/v, pitch, divisions).
     grid_key: Option<(u8, i64, i64, i64, i32)>,
-    selected: Option<Selection>,
+    /// Current selection (multi: click-stacking and box-select).
+    selected: Vec<Selection>,
+    /// Hover preview: nearest point/entity within the pick radius.
+    hover: Option<Selection>,
+    /// In-progress rubber-band selection box, plane coords (start, cursor).
+    box_select: Option<((f64, f64), (f64, f64))>,
+    /// Point being dragged (drag-to-solve).
+    dragging: Option<u32>,
+    /// Whether the current pointer press has moved beyond click distance.
+    drag_moved: bool,
+    was_primary_down: bool,
     last_status: Option<model::SolveStatus>,
 }
 
@@ -79,7 +90,8 @@ impl ViewApp {
         self.sketch = model::Sketch::on_plane(plane);
         self.tool = Tool::None;
         self.sketch_last_point = None;
-        self.selected = None;
+        self.selected.clear();
+        self.hover = None;
         self.last_status = None;
         self.sketch_dirty = true;
         self.snap_camera_to_plane();
@@ -131,10 +143,13 @@ impl ViewApp {
         }
 
         for e in &self.sketch.entities {
-            let is_selected = match (&self.selected, e) {
-                (Some(Selection::Line(id)), model::SketchEntity::Line { id: i, .. })
-                | (Some(Selection::Circle(id)), model::SketchEntity::Circle { id: i, .. }) => *id == *i,
-                _ => false,
+            let is_selected = match e {
+                model::SketchEntity::Line { id, .. } => {
+                    self.selected.contains(&Selection::Line(*id))
+                }
+                model::SketchEntity::Circle { id, .. } => {
+                    self.selected.contains(&Selection::Circle(*id))
+                }
             };
             let dest = if is_selected { &mut highlighted } else { &mut segs };
             match *e {
@@ -200,13 +215,16 @@ impl ViewApp {
     fn cancel_tool(&mut self) {
         self.tool = Tool::None;
         self.sketch_last_point = None;
-        self.selected = None;
+        self.selected.clear();
+        self.hover = None;
+        self.box_select = None;
     }
 
     /// Handle a primary click in sketch mode at plane coordinates.
     fn sketch_click(&mut self, pos: (f64, f64)) {
         if self.tool == Tool::None {
             self.try_select(pos);
+            self.sketch_dirty = true;
             return;
         }
         match self.tool {
@@ -215,8 +233,13 @@ impl ViewApp {
                 let p = self.sketch.add_point(pos.0, pos.1);
                 if let Some(a) = self.sketch_last_point {
                     self.sketch.add_line(a, p);
+                    // One-shot tool: a completed line disarms back to select
+                    // mode, so empty-space drags become box selections again.
+                    self.tool = Tool::None;
+                    self.sketch_last_point = None;
+                } else {
+                    self.sketch_last_point = Some(p);
                 }
-                self.sketch_last_point = Some(p);
                 self.re_solve();
             }
             Tool::Circle => match self.sketch_last_point {
@@ -229,6 +252,8 @@ impl ViewApp {
                     let r = ((pos.0 - cx).powi(2) + (pos.1 - cy).powi(2)).sqrt().max(0.5);
                     self.sketch.add_circle(c, r);
                     self.sketch_last_point = None;
+                    // One-shot: completed circle disarms.
+                    self.tool = Tool::None;
                     self.re_solve();
                 }
             },
@@ -242,18 +267,109 @@ impl ViewApp {
 
     /// Delete the selected entity and everything only it supported.
     fn delete_selected(&mut self) {
-        let Some(sel) = self.selected else { return };
-        match sel {
-            Selection::Line(id) | Selection::Circle(id) => self.sketch.remove_entity(id),
+        for sel in self.selected.drain(..) {
+            match sel {
+                Selection::Line(id) | Selection::Circle(id) => self.sketch.remove_entity(id),
+                Selection::Point(_) => {}
+            }
         }
-        self.selected = None;
         self.re_solve();
     }
 
-    /// Select the nearest line/circle within a small plane distance.
+    /// Press in sketch mode with no tool: grab a point (8 mm) to drag, or
+    /// start a rubber-band selection box on empty space.
+    fn pointer_press(&mut self, pos: (f64, f64)) {
+        const GRAB: f64 = 8.0; // mm — matches the hover radius
+        self.dragging = self
+            .sketch
+            .points
+            .iter()
+            .filter(|p| {
+                let (x, y) = self.sketch.point_pos(p.id);
+                ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt() <= GRAB
+            })
+            .map(|p| p.id)
+            .min_by_key(|id| {
+                let (x, y) = self.sketch.point_pos(*id);
+                ((x - pos.0).powi(2) + (y - pos.1).powi(2)) as i64
+            });
+        self.drag_moved = self.dragging.is_some() || self.box_select.is_some();
+        if self.dragging.is_some() {
+            self.selected.clear();
+        } else if self.hover_target(pos).is_none() {
+            self.box_select = Some((pos, pos));
+        }
+    }
+
+    /// Pointer motion: point-drag re-solves live; box drag extends the box.
+    fn pointer_move(&mut self, pos: (f64, f64)) {
+        if let Some(id) = self.dragging {
+            self.drag_moved = true;
+            self.sketch.set_point_pos(id, pos.0, pos.1);
+            let up = self
+                .sketch
+                .points
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| (p.u_param, p.v_param))
+                .unwrap_or((0, 0));
+            self.last_status = Some(self.sketch.solve_dragged(&[up.0, up.1]));
+            self.sketch_dirty = true;
+        } else if self.box_select.is_some() {
+            self.drag_moved = true;
+            if let Some((start, _)) = self.box_select {
+                self.box_select = Some((start, pos));
+            }
+            self.sketch_dirty = true;
+        }
+    }
+
+    /// Pointer release: finishes a point drag or a box selection.
+    #[cfg(test)] // ui() inlines the drag/box end; tests exercise this state machine
+    fn pointer_release(&mut self) {
+        self.dragging = None;
+        if let Some((start, end)) = self.box_select.take() {
+            // A box that never moved is just an empty click — deselect.
+            if self.drag_moved {
+                self.box_select(start, end);
+            } else {
+                self.selected.clear();
+            }
+            self.drag_moved = false;
+            self.sketch_dirty = true;
+        }
+    }
+
+    /// Click-select: same 8 mm radius as the hover preview.
     fn try_select(&mut self, pos: (f64, f64)) {
-        const THRESHOLD: f64 = 2.5; // mm
+        if let Some(s) = self.hover_target(pos) {
+            if let Some(i) = self.selected.iter().position(|x| *x == s) {
+                self.selected.remove(i);
+            } else {
+                self.selected.push(s);
+            }
+        } else {
+            self.selected.clear();
+        }
+        self.sketch_dirty = true;
+    }
+
+    /// Nearest point or entity within the pick radius (8 mm), points first.
+    fn hover_target(&self, pos: (f64, f64)) -> Option<Selection> {
+        const HOVER: f64 = 8.0; // mm
         let mut best: Option<(f64, Selection)> = None;
+        let mut consider = |d: f64, s: Selection| {
+            if d <= HOVER && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some((d, s));
+            }
+        };
+        for p in &self.sketch.points {
+            let (x, y) = self.sketch.point_pos(p.id);
+            consider(
+                ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt(),
+                Selection::Point(p.id),
+            );
+        }
         for e in &self.sketch.entities {
             let d = match *e {
                 model::SketchEntity::Line { p1, p2, .. } => {
@@ -267,19 +383,98 @@ impl ViewApp {
                     (d - r).abs()
                 }
             };
-            if d < THRESHOLD && best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                best = Some(match *e {
-                    model::SketchEntity::Line { id, .. } => (d, Selection::Line(id)),
-                    model::SketchEntity::Circle { id, .. } => (d, Selection::Circle(id)),
-                });
+            consider(
+                d,
+                match *e {
+                    model::SketchEntity::Line { id, .. } => Selection::Line(id),
+                    model::SketchEntity::Circle { id, .. } => Selection::Circle(id),
+                },
+            );
+        }
+        best.map(|(_, s)| s)
+    }
+
+    /// Select every entity with a reference point inside the box.
+    fn box_select(&mut self, p1: (f64, f64), p2: (f64, f64)) {
+        let (u_min, u_max) = (p1.0.min(p2.0), p1.0.max(p2.0));
+        let (v_min, v_max) = (p1.1.min(p2.1), p1.1.max(p2.1));
+        let inside = |pid: u32| -> bool {
+            let (x, y) = self.sketch.point_pos(pid);
+            x >= u_min && x <= u_max && y >= v_min && y <= v_max
+        };
+        for e in &self.sketch.entities {
+            let hit = match *e {
+                model::SketchEntity::Line { p1, p2, .. } => inside(p1) || inside(p2),
+                model::SketchEntity::Circle { center, .. } => inside(center),
+            };
+            if !hit {
+                continue;
+            }
+            let s = match *e {
+                model::SketchEntity::Line { id, .. } => Selection::Line(id),
+                model::SketchEntity::Circle { id, .. } => Selection::Circle(id),
+            };
+            if !self.selected.contains(&s) {
+                self.selected.push(s);
             }
         }
-        self.selected = best.map(|(_, s)| s);
+        self.sketch_dirty = true;
+    }
+
+    /// The geometric constraints the current selection can produce:
+    /// one line → Horizontal/Vertical; two lines → pair constraints.
+    fn constraints_for_selection(&self) -> Vec<model::SketchConstraint> {
+        let first_line = self.selected.iter().find_map(|s| match s {
+            Selection::Line(id) => Some(*id),
+            _ => None,
+        });
+        let second_line = self
+            .selected
+            .iter()
+            .filter_map(|s| match s {
+                Selection::Line(id) => Some(*id),
+                _ => None,
+            })
+            .nth(1);
+        match (first_line, second_line) {
+            (Some(l), None) => vec![
+                model::SketchConstraint::Horizontal { line: l },
+                model::SketchConstraint::Vertical { line: l },
+            ],
+            (Some(a), Some(b)) => {
+                let (au, av) = self.sketch.point_pos(self.line_points(a).0);
+                let (bu, bv) = self.sketch.point_pos(self.line_points(a).1);
+                let (cu, cv) = self.sketch.point_pos(self.line_points(b).0);
+                let (du, dv) = self.sketch.point_pos(self.line_points(b).1);
+                let d1 = (bu - au, bv - av);
+                let d2 = (du - cu, dv - cv);
+                let dot = d1.0 * d2.0 + d1.1 * d2.1;
+                let m = (d1.0 * d1.0 + d1.1 * d1.1).sqrt() * (d2.0 * d2.0 + d2.1 * d2.1).sqrt();
+                let degrees = (dot / m).clamp(-1.0, 1.0).acos() * 180.0 / std::f64::consts::PI;
+                vec![
+                    model::SketchConstraint::Parallel { a, b },
+                    model::SketchConstraint::Perpendicular { a, b },
+                    model::SketchConstraint::EqualLength { a, b },
+                    model::SketchConstraint::Angle { a, b, degrees },
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn line_points(&self, line: u32) -> (u32, u32) {
+        self.sketch
+            .entities
+            .iter()
+            .find_map(|e| match e {
+                model::SketchEntity::Line { id: i, p1, p2 } if *i == line => Some((*p1, *p2)),
+                _ => None,
+            })
+            .unwrap_or((0, 0))
     }
 
     /// Add a dimension to the current selection at its current size.
-    fn add_dimension_to_selection(&mut self) {
-        let Some(sel) = self.selected else { return };
+    fn add_dimension_to_selection(&mut self) {        let Some(sel) = self.selected.first().copied() else { return };
         let constraint = match sel {
             Selection::Line(id) => {
                 let Some((a, b)) = self.sketch.entities.iter().find_map(|e| match *e {
@@ -310,6 +505,7 @@ impl ViewApp {
                     value: radius * 2.0,
                 }
             }
+            Selection::Point(_) => return,
         };
         let _ = self.sketch.add_constraint(constraint);
         self.re_solve();
@@ -443,10 +639,9 @@ mod tests {
         app.tool = Tool::None;
         // Click on the middle of the line.
         app.sketch_click((25.0, 0.0));
-        assert_eq!(
-            app.selected,
-            Some(Selection::Line(entity_line_id(&app.sketch.entities[0])))
-        );
+        assert!(app.selected.contains(&Selection::Line(entity_line_id(
+            &app.sketch.entities[0]
+        ))));
     }
 
     #[test]
@@ -508,7 +703,7 @@ mod tests {
         app.tool = Tool::None;
         // Select the line: its segment moves to the highlight channel.
         app.sketch_click((25.0, 0.0));
-        assert_eq!(app.selected, Some(Selection::Line(line)));
+        assert!(app.selected.contains(&Selection::Line(line)));
         let geo = app.sketch_segments(None);
         assert!(
             !geo.normal.windows(2).any(|w| w[0] == [0.0, 0.0, 0.0] && w[1] == [50.0, 0.0, 0.0]),
@@ -545,10 +740,107 @@ mod tests {
         let a = app.sketch.add_point(0.0, 0.0);
         let b = app.sketch.add_point(50.0, 0.0);
         app.sketch.add_line(a, b);
-        app.selected = Some(Selection::Line(app.sketch.entities[0].id()));
+        app.selected.push(Selection::Line(app.sketch.entities[0].id()));
         // Click far from the line (line is on y=0).
         app.sketch_click((25.0, 30.0));
-        assert_eq!(app.selected, None);
+        assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn hover_finds_entities_within_generous_radius() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        let lone = app.sketch.add_point(10.0, 10.0);
+        app.tool = Tool::None;
+        // 7mm above the line: within the hover radius (8mm), outside the old 2.5mm.
+        assert_eq!(app.hover_target((25.0, 7.0)), Some(Selection::Line(line)));
+        // Far away: nothing hovered.
+        assert_eq!(app.hover_target((25.0, 30.0)), None);
+        // Nearest wins: hovering near the lone point (off the line) gives the point.
+        assert_eq!(app.hover_target((9.0, 9.0)), Some(Selection::Point(lone)));
+    }
+
+    #[test]
+    fn click_at_hover_distance_selects() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.tool = Tool::None;
+        // Click 5mm off the line — previously needed 2.5mm.
+        app.sketch_click((25.0, 5.0));
+        assert!(app.selected.contains(&Selection::Line(line)));
+    }
+
+    #[test]
+    fn box_select_captures_entities_inside() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let l1 = app.sketch.add_line(a, b);
+        let c = app.sketch.add_point(0.0, 40.0);
+        let d = app.sketch.add_point(50.0, 40.0);
+        let l2 = app.sketch.add_line(c, d);
+        app.tool = Tool::None;
+        // Box covering only the first line (corners clear of the hover radius).
+        app.pointer_press((-10.0, -10.0));
+        app.pointer_move((55.0, 5.0));
+        app.pointer_release();
+        assert!(app.selected.contains(&Selection::Line(l1)));
+        assert!(!app.selected.contains(&Selection::Line(l2)));
+
+        // Box covering both lines: both selected.
+        app.pointer_press((-10.0, -10.0));
+        app.pointer_move((55.0, 45.0));
+        app.pointer_release();
+        assert!(app.selected.contains(&Selection::Line(l1)));
+        assert!(app.selected.contains(&Selection::Line(l2)));
+    }
+
+    #[test]
+    fn drag_point_moves_it_live() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        app.tool = Tool::None;
+        // Press near the point begins a drag.
+        app.pointer_press((1.0, 0.5));
+        assert_eq!(app.dragging, Some(a));
+        // Motion updates the point and re-solves.
+        app.pointer_move((30.0, 0.0));
+        assert_eq!(app.sketch.point_pos(a).0, 30.0);
+        // Release ends the drag.
+        app.pointer_release();
+        assert_eq!(app.dragging, None);
+    }
+    #[test]
+    fn drag_does_not_select() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.sketch.add_line(a, b);
+        app.tool = Tool::None;
+        app.pointer_press((0.0, 0.0));
+        app.pointer_move((20.0, 0.0));
+        app.pointer_release();
+        // A drag must not be treated as a click on the line.
+        assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn drag_starts_only_near_points() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.sketch.add_point(0.0, 0.0);
+        app.tool = Tool::None;
+        app.pointer_press((50.0, 50.0));
+        assert_eq!(app.dragging, None);
     }
 
     #[test]
@@ -616,8 +908,57 @@ mod tests {
     // sketch mode and clicking with the Line tool MUST create a line.
     // Skipped unless E2E=1: needs a GPU adapter (wgpu headless).
     #[test]
-    fn line_tool_clicks_create_line_e2e() {
+    fn box_drag_selects_entities_e2e() {
         let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+
+        harness.get_by_label("Sketch").click();
+        harness.run();
+        harness.get_by_label("Line").click();
+        harness.run();
+
+        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(400.0, 300.0));
+        harness.run();
+
+        // Box-drag around the line: press empty space, drag, release.
+        harness.hover_at(egui::Pos2::new(200.0, 150.0));
+        harness.run_steps(2);
+        harness.drag_at(egui::Pos2::new(200.0, 150.0));
+        harness.run_steps(2);
+        harness.hover_at(egui::Pos2::new(500.0, 400.0));
+        harness.run_steps(2);
+        harness.drop_at(egui::Pos2::new(500.0, 400.0));
+        harness.run();
+
+        let app = harness.state_mut();
+        assert!(
+            app.selected.contains(&Selection::Line(app.sketch.entities[0].id())),
+            "box drag should select the enclosed line, selected={:?}",
+            app.selected
+        );
+    }
+
+    #[test]
+    fn line_tool_clicks_create_line_e2e() {        let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(800.0, 600.0))
             .wgpu()
             .build_eframe(|_cc| ViewApp::default());
@@ -689,13 +1030,13 @@ impl eframe::App for ViewApp {
                 if ui.add(line_btn).clicked() {
                     self.tool = Tool::Line;
                     self.sketch_last_point = None;
-                    self.selected = None;
+                    self.selected.clear();
                 }
                 let circle_btn = egui::Button::new("Circle").selected(self.tool == Tool::Circle);
                 if ui.add(circle_btn).clicked() {
                     self.tool = Tool::Circle;
                     self.sketch_last_point = None;
-                    self.selected = None;
+                    self.selected.clear();
                 }
                 ui.separator();
                 ui.label("plane");
@@ -725,7 +1066,8 @@ impl eframe::App for ViewApp {
                     self.sketch = model::Sketch::new();
                     self.tool = Tool::None;
                     self.sketch_last_point = None;
-                    self.selected = None;
+                    self.selected.clear();
+                    self.hover = None;
                     self.last_status = None;
                     self.sketch_dirty = true;
                 }
@@ -779,6 +1121,27 @@ impl eframe::App for ViewApp {
                                 model::SketchConstraint::Coincident { .. } => {
                                     ui.label(format!("{mark}coincident"));
                                 }
+                                model::SketchConstraint::Horizontal { .. } => {
+                                    ui.label(format!("{mark}horizontal"));
+                                }
+                                model::SketchConstraint::Vertical { .. } => {
+                                    ui.label(format!("{mark}vertical"));
+                                }
+                                model::SketchConstraint::Parallel { .. } => {
+                                    ui.label(format!("{mark}parallel"));
+                                }
+                                model::SketchConstraint::Perpendicular { .. } => {
+                                    ui.label(format!("{mark}perpendicular"));
+                                }
+                                model::SketchConstraint::EqualLength { .. } => {
+                                    ui.label(format!("{mark}equal length"));
+                                }
+                                model::SketchConstraint::Angle { degrees, .. } => {
+                                    ui.label(format!("{mark}{:.0}°", degrees));
+                                }
+                                model::SketchConstraint::Tangent { .. } => {
+                                    ui.label(format!("{mark}tangent"));
+                                }
                             }
                             if ui.button("✕").clicked() {
                                 self.sketch.remove_constraint(idx);
@@ -787,18 +1150,44 @@ impl eframe::App for ViewApp {
                         });
                     }
                     ui.separator();
-                    let sel_label = match self.selected {
-                        Some(Selection::Line(_)) => "line selected — Add Distance",
-                        Some(Selection::Circle(_)) => "circle selected — Add Diameter",
-                        None => "click an entity to select",
+                    let sel_label = match self.selected.len() {
+                        0 => "click an entity to select (or drag a box)",
+                        1 => match self.selected[0] {
+                            Selection::Line(_) => "line selected — H/V or Add Distance",
+                            Selection::Circle(_) => "circle selected — Add Diameter",
+                            Selection::Point(_) => "point selected — drag to move",
+                        },
+                        n if n >= 2 => "multiple selected — box or click to change",
+                        _ => "click an entity to select",
                     };
                     ui.label(sel_label);
+                    if !self.constraints_for_selection().is_empty() {
+                        ui.horizontal(|ui| {
+                            for c in self.constraints_for_selection() {
+                                let label = match c {
+                                    model::SketchConstraint::Horizontal { .. } => "H".to_string(),
+                                    model::SketchConstraint::Vertical { .. } => "V".to_string(),
+                                    model::SketchConstraint::Parallel { .. } => "∥".to_string(),
+                                    model::SketchConstraint::Perpendicular { .. } => "⊥".to_string(),
+                                    model::SketchConstraint::EqualLength { .. } => "=".to_string(),
+                                    model::SketchConstraint::Angle { degrees, .. } => {
+                                        format!("{:.0}°", degrees)
+                                    }
+                                    _ => continue,
+                                };
+                                if ui.button(label).clicked() {
+                                    let _ = self.sketch.add_constraint(c);
+                                    re_solve_needed = true;
+                                }
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
-                        if self.selected.is_some() && ui.button("Add Dimension").clicked() {
+                        if !self.selected.is_empty() && ui.button("Add Dimension").clicked() {
                             self.add_dimension_to_selection();
                             re_solve_needed = true;
                         }
-                        if self.selected.is_some() && ui.button("Delete").clicked() {
+                        if !self.selected.is_empty() && ui.button("Delete").clicked() {
                             self.delete_selected();
                             re_solve_needed = true;
                         }
@@ -833,8 +1222,18 @@ impl eframe::App for ViewApp {
         let mut cancelled = false;
         let mut delete_requested = false;
         let mut cursor_plane: Option<(f64, f64)> = None;
+        let mut press_started = false;
+        let mut released = false;
+        let mut down = false;
+        let mut release_screen: Option<egui::Pos2> = None;
         ui.ctx().input(|i| {
             let p = &i.pointer;
+            down = p.primary_down();
+            press_started = down && !self.was_primary_down;
+            released = !down && self.was_primary_down;
+            if released {
+                release_screen = p.hover_pos();
+            }
             if self.mode == Mode::Orbit
                 && p.primary_down()
             {
@@ -851,7 +1250,7 @@ impl eframe::App for ViewApp {
                 if i.key_pressed(egui::Key::Escape) || p.secondary_clicked() {
                     cancelled = true;
                 }
-                if self.selected.is_some() && i.key_pressed(egui::Key::Delete) {
+                if !self.selected.is_empty() && i.key_pressed(egui::Key::Delete) {
                     delete_requested = true;
                 }
             }
@@ -860,6 +1259,7 @@ impl eframe::App for ViewApp {
         self.camera.orbit(orbit.0, orbit.1);
         self.camera.pan(pan.0 * 0.002, pan.1 * 0.002);
         self.camera.zoom(zoom);
+        self.was_primary_down = down;
 
         if cancelled {
             self.cancel_tool();
@@ -870,9 +1270,8 @@ impl eframe::App for ViewApp {
         }
 
         // Current cursor position on the sketch plane, for rubber-band
-        // previews (needs the camera AFTER pan/zoom above).
+        // previews and point dragging (needs the camera AFTER pan/zoom above).
         if self.mode == Mode::Sketch
-            && self.tool != Tool::None
             && let Some(hover) = ui.ctx().input(|i| i.pointer.hover_pos())
             && rect.contains(hover)
         {
@@ -884,8 +1283,133 @@ impl eframe::App for ViewApp {
             cursor_plane = ray_plane_uv(origin, dir, self.sketch.plane);
         }
 
+        // Hover preview + rubber-band box outline, uploaded per frame while
+        // they are live (cheap buffers).
+        if self.mode == Mode::Sketch {
+            self.hover = cursor_plane.and_then(|p| self.hover_target(p));
+            let mut hover_segs = Vec::new();
+            if let Some((start, end)) = self.box_select {
+                let w0 = self.sketch.plane.to_world(start.0, start.1);
+                let w1 = self.sketch.plane.to_world(start.0, end.1);
+                let w2 = self.sketch.plane.to_world(end.0, end.1);
+                let w3 = self.sketch.plane.to_world(end.0, start.1);
+                for (a, b) in [(w0, w1), (w1, w2), (w2, w3), (w3, w0)] {
+                    hover_segs.push([a[0] as f32, a[1] as f32, a[2] as f32]);
+                    hover_segs.push([b[0] as f32, b[1] as f32, b[2] as f32]);
+                }
+            }
+            if let Some(h) = self.hover {
+                match h {
+                    Selection::Line(id) => {
+                        if let Some((p1, p2)) = self
+                            .sketch
+                            .entities
+                            .iter()
+                            .find_map(|e| match *e {
+                                model::SketchEntity::Line { id: i, p1, p2 } if i == id => {
+                                    Some((p1, p2))
+                                }
+                                _ => None,
+                            })
+                        {
+                            let (au, av) = self.sketch.point_pos(p1);
+                            let (bu, bv) = self.sketch.point_pos(p2);
+                            let wa = self.sketch.plane.to_world(au, av);
+                            let wb = self.sketch.plane.to_world(bu, bv);
+                            hover_segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                            hover_segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                        }
+                    }
+                    Selection::Circle(id) => {
+                        if let Some(((cu, cv), r)) = self
+                            .sketch
+                            .entities
+                            .iter()
+                            .find_map(|e| match *e {
+                                model::SketchEntity::Circle { id: i, center, radius_param, .. }
+                                    if i == id =>
+                                {
+                                    Some((
+                                        self.sketch.point_pos(center),
+                                        self.sketch.params[&radius_param],
+                                    ))
+                                }
+                                _ => None,
+                            })
+                        {
+                            let n = 32;
+                            for i in 0..n {
+                                let a0 = (i as f64) * std::f64::consts::TAU / n as f64;
+                                let a1 = ((i + 1) as f64) * std::f64::consts::TAU / n as f64;
+                                let w0 = self.sketch.plane.to_world(cu + r * a0.cos(), cv + r * a0.sin());
+                                let w1 = self.sketch.plane.to_world(cu + r * a1.cos(), cv + r * a1.sin());
+                                hover_segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+                                hover_segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
+                            }
+                        }
+                    }
+                    Selection::Point(id) => {
+                        let (x, y) = self.sketch.point_pos(id);
+                        let w = self.sketch.plane.to_world(x, y);
+                        const M: f32 = 4.0;
+                        for (dx, dy) in [(-M, -M), (M, -M), (M, M), (-M, M)] {
+                            hover_segs.push([w[0] as f32 + dx, w[1] as f32 + dy, w[2] as f32]);
+                            hover_segs.push([w[0] as f32, w[1] as f32, w[2] as f32]);
+                        }
+                    }
+                }
+            }
+            self.viewport.set_hover(hover_segs);
+        }
+
+        // Drag-to-solve: press near a point grabs it; motion re-solves with
+        // that param marked dragged; release ends the drag. Box release is
+        // separate — a box never sets `dragging`.
+        if self.mode == Mode::Sketch && self.tool == Tool::None {
+            if std::env::var("CAD_DEBUG").is_ok() {
+                eprintln!(
+                    "DBG: press={press_started} released={released} down={down} cursor={cursor_plane:?} box={:?} drag={:?} hover={:?} mode={:?}",
+                    self.box_select, self.dragging,
+                    ui.ctx().input(|i| i.pointer.hover_pos()), self.mode
+                );
+            }
+            if press_started
+                && let Some(plane_pos) = cursor_plane
+            {
+                self.pointer_press(plane_pos);
+            }
+            if (self.dragging.is_some() || self.box_select.is_some())
+                && let Some(plane_pos) = cursor_plane
+            {
+                self.pointer_move(plane_pos);
+            }
+            if released {
+                if self.dragging.take().is_some() {
+                    self.drag_moved = false;
+                } else if let Some((start, _)) = self.box_select.take() {
+                    // The release position is the final box corner; a
+                    // zero-area box (plain click) selects nothing.
+                    let end = release_screen
+                        .and_then(|sp| {
+                            let ndc = glam::Vec2::new(
+                                2.0 * (sp.x - rect.left()) / rect.width() - 1.0,
+                                1.0 - 2.0 * (sp.y - rect.top()) / rect.height(),
+                            );
+                            let (origin, dir) =
+                                self.camera.view_ray(ndc, rect.aspect_ratio());
+                            ray_plane_uv(origin, dir, self.sketch.plane)
+                        })
+                        .unwrap_or(start);
+                    self.box_select(start, end);
+                    self.drag_moved = false;
+                    self.sketch_dirty = true;
+                }
+            }
+        }
+
         if viewport.clicked()
             && click_routes_to_sketch(self.mode)
+            && !self.drag_moved
             && let Some(screen_pos) = viewport.hover_pos()
         {
             let ndc = glam::Vec2::new(
