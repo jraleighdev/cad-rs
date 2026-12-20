@@ -28,12 +28,14 @@ enum Tool {
     Circle,
     Rectangle,
     Polygon,
+    Arc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Selection {
     Line(u32),
     Circle(u32),
+    Arc(u32),
     Point(u32),
 }
 
@@ -69,6 +71,11 @@ struct ViewApp {
     /// The viewport surface rect as of last paint — the click surface
     /// pointer gestures are gated against.
     viewport_rect: Option<egui::Rect>,
+    /// 3-point arc tool state: stage (0 start, 1 end, 2 on-arc), the start
+    /// vertex, and the (points, entities) lengths at start — Esc truncates.
+    arc_stage: usize,
+    arc_start: Option<u32>,
+    arc_base: (usize, usize),
     /// Polygon tool state: first vertex, vertices placed so far, and the
     /// (points, entities) lengths at start — Esc truncates back to it.
     polygon_start: Option<u32>,
@@ -157,14 +164,10 @@ impl ViewApp {
         }
 
         for e in &self.sketch.entities {
-            let is_selected = match e {
-                model::SketchEntity::Line { id, .. } => {
-                    self.selected.contains(&Selection::Line(*id))
-                }
-                model::SketchEntity::Circle { id, .. } => {
-                    self.selected.contains(&Selection::Circle(*id))
-                }
-            };
+            let is_selected = self.selected.iter().any(|sel| match sel {
+                Selection::Line(id) | Selection::Circle(id) | Selection::Arc(id) => *id == e.id(),
+                Selection::Point(_) => false,
+            });
             let dest = if is_selected { &mut highlighted } else { &mut segs };
             match *e {
                 model::SketchEntity::Line { p1, p2, .. } => {
@@ -178,6 +181,10 @@ impl ViewApp {
                 model::SketchEntity::Circle { id, .. } => {
                     let ((cu, cv), r) = self.sketch.circle_center_radius(id);
                     Self::push_plane_circle(dest, &self.sketch.plane, cu, cv, r);
+                }
+                model::SketchEntity::Arc { id, .. } => {
+                    let (c, a, b) = self.sketch.arc_points(id);
+                    Self::push_plane_arc(dest, &self.sketch.plane, c, a, b);
                 }
             }
         }
@@ -228,11 +235,101 @@ impl ViewApp {
                         segs.push([ws[0] as f32, ws[1] as f32, ws[2] as f32]);
                     }
                 }
+                Tool::Arc => {
+                    if self.arc_stage == 1 {
+                        // start placed: preview chord to the cursor
+                        let wa = self.sketch.plane.to_world(pu, pv);
+                        let wb = self.sketch.plane.to_world(cu, cv);
+                        segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                        segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                    } else if self.arc_stage == 2 {
+                        // start+end placed: preview the arc through the cursor
+                        let (eu, ev) = self.sketch.point_pos(p);
+                        let start = self.arc_start.expect("arc start in stage 2");
+                        let (su, sv) = self.sketch.point_pos(start);
+                        // Circumcircle of start, end and the cursor.
+                        let d = 2.0 * ((su - cu) * (ev - cv) - (eu - cu) * (sv - cv));
+                        if d.abs() > 1e-9 {
+                            let s2 = su * su + sv * sv;
+                            let e2 = eu * eu + ev * ev;
+                            let m2 = cu * cu + cv * cv;
+                            let cu2 = (s2 * (ev - cv) + e2 * (cv - sv) + m2 * (sv - ev)) / d;
+                            let cv2 = (s2 * (cu - eu) + e2 * (eu - su) + m2 * (su - cu)) / d;
+                            let r = ((su - cu2).powi(2) + (sv - cv2).powi(2)).sqrt();
+                            let ang = |x: f64, y: f64| (y - cv2).atan2(x - cu2);
+                            let a0 = ang(su, sv);
+                            let a1 = ang(eu, ev);
+                            let am = ang(cu, cv);
+                            let in_sweep = |t: f64, s0: f64, s1: f64| -> bool {
+                                let mut dt = t - s0;
+                                while dt < 0.0 {
+                                    dt += std::f64::consts::TAU;
+                                }
+                                let mut sw = s1 - s0;
+                                while sw <= 0.0 {
+                                    sw += std::f64::consts::TAU;
+                                }
+                                dt <= sw
+                            };
+                            // Sweep whichever way passes through the cursor.
+                            if in_sweep(am, a0, a1) {
+                                Self::push_plane_arc_sweep(
+                                    &mut segs, &self.sketch.plane, (cu2, cv2), r, a0, a1,
+                                );
+                            } else {
+                                Self::push_plane_arc_sweep(
+                                    &mut segs, &self.sketch.plane, (cu2, cv2), r, a1, a0,
+                                );
+                            }
+                        }
+                    }
+                }
                 Tool::None => {}
             }
         }
 
         OverlayGeometry { normal: segs, highlighted }
+    }
+
+    /// Polyline for an arc from angle(a) to angle(b) CCW around `c`.
+    fn push_plane_arc(
+        segs: &mut Vec<[f32; 3]>,
+        plane: &model::Plane,
+        c: (f64, f64),
+        a: (f64, f64),
+        b: (f64, f64),
+    ) {
+        let r = ((a.0 - c.0).powi(2) + (a.1 - c.1).powi(2)).sqrt();
+        if r <= 0.0 {
+            return;
+        }
+        let a0 = (a.1 - c.1).atan2(a.0 - c.0);
+        let a1 = (b.1 - c.1).atan2(b.0 - c.0);
+        Self::push_plane_arc_sweep(segs, plane, c, r, a0, a1);
+    }
+
+    /// Subdivided arc from `a0` to `a1` (CCW sweep normalized).
+    fn push_plane_arc_sweep(
+        segs: &mut Vec<[f32; 3]>,
+        plane: &model::Plane,
+        c: (f64, f64),
+        r: f64,
+        a0: f64,
+        a1: f64,
+    ) {
+        const N: usize = 32;
+        let mut sweep = a1 - a0;
+        while sweep <= 0.0 {
+            sweep += std::f64::consts::TAU;
+        }
+        for i in 0..N {
+            let t0 = a0 + sweep * (i as f64) / N as f64;
+            let t1 = a0 + sweep * (i as f64 + 1.0) / N as f64;
+            let w0 = plane.to_world(c.0 + r * t0.cos(), c.1 + r * t0.sin());
+            let w1 = plane.to_world(c.0 + r * t1.cos(), c.1 + r * t1.sin());
+            segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+            segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
+        }
     }
 
     fn push_plane_circle(
@@ -262,20 +359,33 @@ impl ViewApp {
         self.polygon_start = None;
         self.polygon_vertices = 0;
         self.polygon_base = (0, 0);
+        self.arc_stage = 0;
+        self.arc_start = None;
+        self.arc_base = (0, 0);
     }
 
     fn cancel_tool(&mut self) {
         // An unfinished polygon's placed vertices/edges belong to the
         // cancelled gesture — remove them.
-        if self.tool == Tool::Polygon && self.polygon_start.is_some() {
-            self.sketch.points.truncate(self.polygon_base.0);
-            self.sketch.entities.truncate(self.polygon_base.1);
+        if self.tool == Tool::Polygon && self.polygon_start.is_some()
+            || self.tool == Tool::Arc && self.arc_stage > 0
+        {
+            let base = if self.tool == Tool::Polygon {
+                self.polygon_base
+            } else {
+                self.arc_base
+            };
+            self.sketch.points.truncate(base.0);
+            self.sketch.entities.truncate(base.1);
             self.re_solve();
         }
         self.tool = Tool::None;
         self.polygon_start = None;
         self.polygon_vertices = 0;
         self.polygon_base = (0, 0);
+        self.arc_stage = 0;
+        self.arc_start = None;
+        self.arc_base = (0, 0);
         self.sketch_last_point = None;
         self.selected.clear();
         self.hover = None;
@@ -368,6 +478,68 @@ impl ViewApp {
                     self.polygon_vertices += 1;
                 }
             }
+            Tool::Arc => {
+                // 3-point arc: start, end, then a point on the arc.
+                match self.arc_stage {
+                    0 => {
+                        self.arc_base = (self.sketch.points.len(), self.sketch.entities.len());
+                        let p = self.sketch.add_point(pos.0, pos.1);
+                        self.arc_start = Some(p);
+                        self.sketch_last_point = Some(p);
+                        self.arc_stage = 1;
+                    }
+                    1 => {
+                        let p = self.sketch.add_point(pos.0, pos.1);
+                        self.sketch_last_point = Some(p);
+                        self.arc_stage = 2;
+                    }
+                    _ => {
+                        let start = self.arc_start.take().unwrap();
+                        let end = self.sketch_last_point.take().unwrap();
+                        let (su, sv) = self.sketch.point_pos(start);
+                        let (eu, ev) = self.sketch.point_pos(end);
+                        // Circumcircle of start, end and the on-arc click.
+                        let d = 2.0 * ((su - pos.0) * (ev - pos.1) - (eu - pos.0) * (sv - pos.1));
+                        if d.abs() < 1e-9 {
+                            self.arc_start = Some(start);
+                            self.sketch_last_point = Some(end);
+                            return;
+                        }
+                        let s2 = su * su + sv * sv;
+                        let e2 = eu * eu + ev * ev;
+                        let m2 = pos.0 * pos.0 + pos.1 * pos.1;
+                        let cu = (s2 * (ev - pos.1) + e2 * (pos.1 - sv) + m2 * (sv - ev)) / d;
+                        let cv = (s2 * (pos.0 - eu) + e2 * (eu - su) + m2 * (su - pos.0)) / d;
+                        // Stored arcs sweep CCW from start to end in plane
+                        // UV — swap the endpoints when the on-arc point is
+                        // not on that side.
+                        let ang = |x: f64, y: f64| (y - cv).atan2(x - cu);
+                        let (a0, a1, am) = (ang(su, sv), ang(eu, ev), ang(pos.0, pos.1));
+                        let in_sweep = |t: f64, s0: f64, s1: f64| -> bool {
+                            let mut dt = t - s0;
+                            while dt < 0.0 {
+                                dt += std::f64::consts::TAU;
+                            }
+                            let mut sw = s1 - s0;
+                            while sw <= 0.0 {
+                                sw += std::f64::consts::TAU;
+                            }
+                            dt <= sw
+                        };
+                        if in_sweep(am, a0, a1) {
+                            self.sketch.set_point_pos(start, su, sv);
+                            self.sketch.set_point_pos(end, eu, ev);
+                        } else {
+                            self.sketch.set_point_pos(start, eu, ev);
+                            self.sketch.set_point_pos(end, su, sv);
+                        }
+                        let center = self.sketch.add_point(cu, cv);
+                        let _ = self.sketch.add_arc(center, start, end);
+                        self.arm_tool(Tool::None);
+                        self.re_solve();
+                    }
+                }
+            }
             Tool::Circle => match self.sketch_last_point {
                 None => {
                     let p = self.sketch.add_point(pos.0, pos.1);
@@ -395,7 +567,9 @@ impl ViewApp {
     fn delete_selected(&mut self) {
         for sel in self.selected.drain(..) {
             match sel {
-                Selection::Line(id) | Selection::Circle(id) => self.sketch.remove_entity(id),
+                Selection::Line(id) | Selection::Circle(id) | Selection::Arc(id) => {
+                    self.sketch.remove_entity(id)
+                }
                 Selection::Point(_) => {}
             }
         }
@@ -508,12 +682,14 @@ impl ViewApp {
                     let d = ((pos.0 - cx).powi(2) + (pos.1 - cy).powi(2)).sqrt();
                     (d - r).abs()
                 }
+                model::SketchEntity::Arc { id, .. } => dist_to_arc(&self.sketch, id, pos),
             };
             consider(
                 d,
                 match *e {
                     model::SketchEntity::Line { id, .. } => Selection::Line(id),
                     model::SketchEntity::Circle { id, .. } => Selection::Circle(id),
+                    model::SketchEntity::Arc { id, .. } => Selection::Arc(id),
                 },
             );
         }
@@ -532,6 +708,9 @@ impl ViewApp {
             let hit = match *e {
                 model::SketchEntity::Line { p1, p2, .. } => inside(p1) || inside(p2),
                 model::SketchEntity::Circle { center, .. } => inside(center),
+                model::SketchEntity::Arc { center, start, end, .. } => {
+                    inside(center) || inside(start) || inside(end)
+                }
             };
             if !hit {
                 continue;
@@ -539,6 +718,7 @@ impl ViewApp {
             let s = match *e {
                 model::SketchEntity::Line { id, .. } => Selection::Line(id),
                 model::SketchEntity::Circle { id, .. } => Selection::Circle(id),
+                model::SketchEntity::Arc { id, .. } => Selection::Arc(id),
             };
             if !self.selected.contains(&s) {
                 self.selected.push(s);
@@ -602,6 +782,7 @@ impl ViewApp {
     /// Add a dimension to the current selection at its current size.
     fn add_dimension_to_selection(&mut self) {        let Some(sel) = self.selected.first().copied() else { return };
         let constraint = match sel {
+            Selection::Arc(_) => return, // arc dimensions deferred
             Selection::Line(id) => {
                 let Some((a, b)) = self.sketch.entities.iter().find_map(|e| match *e {
                     model::SketchEntity::Line { id: i, p1, p2 } if i == id => Some((p1, p2)),
@@ -654,12 +835,13 @@ impl ViewApp {
     /// Sketch menu actions — identical to the toolbar buttons.
     fn sketch_menu_action(&mut self, item: &str) {
         match item {
-            "Line" | "Circle" | "Rectangle" | "Polygon" => {
+            "Line" | "Circle" | "Rectangle" | "Polygon" | "Arc" => {
                 self.arm_tool(match item {
                     "Line" => Tool::Line,
                     "Circle" => Tool::Circle,
                     "Rectangle" => Tool::Rectangle,
-                    _ => Tool::Polygon,
+                    "Polygon" => Tool::Polygon,
+                    _ => Tool::Arc,
                 });
             }
             "Clear sketch" => {
@@ -782,6 +964,10 @@ impl ViewApp {
                     egui::Button::new("Poly").selected(self.tool == Tool::Polygon);
                 if ui.add(poly_btn).clicked() {
                     self.arm_tool(Tool::Polygon);
+                }
+                let arc_btn = egui::Button::new("Arc").selected(self.tool == Tool::Arc);
+                if ui.add(arc_btn).clicked() {
+                    self.arm_tool(Tool::Arc);
                 }
                 ui.separator();
                 ui.label("plane");
@@ -908,6 +1094,7 @@ impl ViewApp {
                         1 => match self.selected[0] {
                             Selection::Line(_) => "line selected — H/V or Add Distance",
                             Selection::Circle(_) => "circle selected — Add Diameter",
+                            Selection::Arc(_) => "arc selected — drag endpoints to reshape",
                             Selection::Point(_) => "point selected — drag to move",
                         },
                         n if n >= 2 => "multiple selected — box or click to change",
@@ -1033,6 +1220,29 @@ fn status_text(status: Option<model::SolveStatus>) -> String {
     }
 }
 
+/// Point-to-arc distance: min over a sampled polyline (fine for 8 mm picking).
+fn dist_to_arc(sketch: &model::Sketch, id: u32, pos: (f64, f64)) -> f64 {
+    let (c, a, b) = sketch.arc_points(id);
+    let r = ((a.0 - c.0).powi(2) + (a.1 - c.1).powi(2)).sqrt();
+    if r <= 0.0 {
+        return f64::INFINITY;
+    }
+    let a0 = (a.1 - c.1).atan2(a.0 - c.0);
+    let a1 = (b.1 - c.1).atan2(b.0 - c.0);
+    let mut sweep = a1 - a0;
+    while sweep <= 0.0 {
+        sweep += std::f64::consts::TAU;
+    }
+    let n = 64;
+    (0..=n)
+        .map(|i| {
+            let t = a0 + sweep * (i as f64) / n as f64;
+            let (x, y) = (c.0 + r * t.cos(), c.1 + r * t.sin());
+            ((pos.0 - x).powi(2) + (pos.1 - y).powi(2)).sqrt()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Distance from a point to a segment in the plane.
 fn dist_point_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     let abx = bx - ax;
@@ -1071,7 +1281,7 @@ fn edit_menu_items() -> Vec<&'static str> {
 }
 
 fn sketch_menu_items() -> Vec<&'static str> {
-    vec!["Line", "Circle", "Rectangle", "Polygon", "Clear sketch"]
+    vec!["Line", "Circle", "Rectangle", "Polygon", "Arc", "Clear sketch"]
 }
 
 /// Sketch-mode tools the toolbar offers; empty in orbit (3D) mode —
@@ -1079,7 +1289,7 @@ fn sketch_menu_items() -> Vec<&'static str> {
 #[cfg(test)] // the toolbar's `if self.mode == Sketch` guard is the runtime side
 fn toolbar_tools(mode: Mode) -> Vec<&'static str> {
     match mode {
-        Mode::Sketch => vec!["Line", "Circle", "Rect", "Poly", "Clear"],
+        Mode::Sketch => vec!["Line", "Circle", "Rect", "Poly", "Arc", "Clear"],
         Mode::Orbit => vec![],
     }
 }
@@ -1101,7 +1311,7 @@ mod tests {
         let mut app = ViewApp::default();
         app.enter_sketch();
         assert_eq!(edit_menu_items(), vec!["Delete selected"]);
-        assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Rectangle", "Polygon", "Clear sketch"]);
+        assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Rectangle", "Polygon", "Arc", "Clear sketch"]);
     }
 
     #[test]
@@ -1224,6 +1434,45 @@ mod tests {
     }
 
     #[test]
+    fn arc_tool_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Arc").click();
+        harness.run();
+        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(480.0, 300.0)); // start
+        click(&mut harness, egui::Pos2::new(320.0, 300.0)); // end
+        click(&mut harness, egui::Pos2::new(400.0, 220.0)); // on arc
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.sketch.entities.len(), 1, "one arc placed");
+        assert!(matches!(
+            app.sketch.entities[0],
+            model::SketchEntity::Arc { .. }
+        ));
+        assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
     fn status_label_visible_in_orbit_mode_e2e() {
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(1024.0, 768.0))
@@ -1328,7 +1577,7 @@ mod tests {
         let mut app = ViewApp::default();
         app.enter_sketch();
         // Sketch mode: tool buttons offered.
-        assert_eq!(toolbar_tools(app.mode), vec!["Line", "Circle", "Rect", "Poly", "Clear"]);
+        assert_eq!(toolbar_tools(app.mode), vec!["Line", "Circle", "Rect", "Poly", "Arc", "Clear"]);
         // Orbit (3D) mode: no sketch tools.
         app.mode = Mode::Orbit;
         assert!(toolbar_tools(app.mode).is_empty());
@@ -1392,6 +1641,61 @@ mod tests {
         assert_eq!(app.sketch.points.len(), 0, "placed vertices removed");
         assert_eq!(app.sketch.entities.len(), 0, "placed edges removed");
         assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
+    fn arc_tool_three_clicks_makes_ccw_arc() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Arc;
+        app.sketch_click((40.0, 0.0)); // start (right of center)
+        assert_eq!(app.sketch.points.len(), 1);
+        app.sketch_click((-40.0, 0.0)); // end (left)
+        assert_eq!(app.sketch.points.len(), 2);
+        app.sketch_click((0.0, 40.0)); // on-arc: top — CCW from start to end passes here
+        assert_eq!(app.sketch.points.len(), 3, "two endpoints + center");
+        assert_eq!(app.sketch.entities.len(), 1);
+        assert!(matches!(
+            app.sketch.entities[0],
+            model::SketchEntity::Arc { .. }
+        ));
+        assert_eq!(app.tool, Tool::None, "disarms on completion");
+        assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
+        // Center is the circumcenter: (0,0)-ish for these three points.
+        let model::SketchEntity::Arc { id, .. } = app.sketch.entities[0] else { unreachable!() };
+        let (c, a, b) = app.sketch.arc_points(id);
+        assert!((c.0).abs() < 1e-6 && (c.1).abs() < 1e-6, "center {c:?}");
+        let _ = (a, b);
+    }
+
+    #[test]
+    fn arc_tool_esc_cancels_and_undoes() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Arc;
+        app.sketch_click((10.0, 10.0));
+        app.sketch_click((50.0, 10.0));
+        app.cancel_tool();
+        assert_eq!(app.sketch.points.len(), 0, "placed arc points removed");
+        assert_eq!(app.sketch.entities.len(), 0);
+        assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
+    fn arc_tool_selects_and_deletes_e2e() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Arc;
+        app.sketch_click((40.0, 0.0));
+        app.sketch_click((-40.0, 0.0));
+        app.sketch_click((0.0, 40.0));
+        // Click the top of the arc (10 mm above center on the sweep).
+        app.tool = Tool::None;
+        app.sketch_click((0.0, 40.0));
+        assert_eq!(app.selected.len(), 1, "clicked the arc, selected={:?}", app.selected);
+        app.delete_selected();
+        assert_eq!(app.sketch.entities.len(), 0, "arc deleted");
+        assert_eq!(app.sketch.points.len(), 0, "arc points swept");
     }
 
     #[test]
@@ -1900,6 +2204,19 @@ impl eframe::App for ViewApp {
                             let wb = self.sketch.plane.to_world(bu, bv);
                             hover_segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
                             hover_segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                        }
+                    }
+                    Selection::Arc(id) => {
+                        if let Some(e) = self
+                            .sketch
+                            .entities
+                            .iter()
+                            .find(|e| matches!(e, model::SketchEntity::Arc { id: i, .. } if *i == id))
+                            .copied()
+                        {
+                            let model::SketchEntity::Arc { id, .. } = e else { unreachable!() };
+                            let (c, a, b) = self.sketch.arc_points(id);
+                            Self::push_plane_arc(&mut hover_segs, &self.sketch.plane, c, a, b);
                         }
                     }
                     Selection::Circle(id) => {
