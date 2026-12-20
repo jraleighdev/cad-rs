@@ -525,6 +525,121 @@ impl ViewApp {
             eprintln!("STL export failed: {e:?}");
         }
     }
+    /// Sketch menu actions — identical to the toolbar buttons.
+    fn sketch_menu_action(&mut self, item: &str) {
+        match item {
+            "Line" | "Circle" => {
+                self.tool = if item == "Line" { Tool::Line } else { Tool::Circle };
+                self.sketch_last_point = None;
+                self.selected.clear();
+            }
+            "Clear sketch" => {
+                self.sketch = model::Sketch::new();
+                self.tool = Tool::None;
+                self.sketch_last_point = None;
+                self.selected.clear();
+                self.hover = None;
+                self.last_status = None;
+                self.sketch_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Menus: File (export/quit), Edit, Sketch. The two *_menu_items
+    /// helpers keep the items and the tests in lockstep.
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("File", |ui| {
+            if ui.button("Export STL…").clicked() {
+                self.export_stl_dialog();
+            }
+            if ui.button("Quit").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        ui.menu_button("Edit", |ui| {
+            for item in edit_menu_items() {
+                let resp = ui.add_enabled(!self.selected.is_empty(), egui::Button::new(item));
+                if resp.clicked() {
+                    self.delete_selected();
+                }
+            }
+        });
+        ui.menu_button("Sketch", |ui| {
+            for item in sketch_menu_items() {
+                if ui.button(item).clicked() {
+                    self.sketch_menu_action(item);
+                }
+            }
+        });
+    }
+
+    /// Mode + tool toolbar.
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            // The button shows the mode you'd switch TO, not the current one.
+            let mode_label = match self.mode {
+                // Destination mode; suffixed "mode" to stay distinct from
+                // the Sketch menu for both users and kittest queries.
+                Mode::Orbit => "Sketch mode",
+                Mode::Sketch => "3D mode",
+            };
+            if ui.add(egui::Button::new(mode_label).selected(self.mode == Mode::Sketch)).clicked() {
+                match self.mode {
+                    Mode::Orbit => self.enter_sketch(),
+                    Mode::Sketch => self.mode = Mode::Orbit,
+                }
+            }
+            if self.mode == Mode::Sketch {
+                ui.separator();
+                let line_btn = egui::Button::new("Line").selected(self.tool == Tool::Line);
+                if ui.add(line_btn).clicked() {
+                    self.tool = Tool::Line;
+                    self.sketch_last_point = None;
+                    self.selected.clear();
+                }
+                let circle_btn = egui::Button::new("Circle").selected(self.tool == Tool::Circle);
+                if ui.add(circle_btn).clicked() {
+                    self.tool = Tool::Circle;
+                    self.sketch_last_point = None;
+                    self.selected.clear();
+                }
+                ui.separator();
+                ui.label("plane");
+                for (label, plane) in [
+                    ("XY", model::Plane::XY),
+                    ("YZ", model::Plane::YZ),
+                    ("XZ", model::Plane::XZ),
+                ] {
+                    let selected = self.sketch.plane == plane;
+                    if ui.add(egui::Button::new(label).selected(selected)).clicked() {
+                        self.select_plane(plane);
+                    }
+                }
+                ui.separator();
+                let text = status_text(self.last_status);
+                if !text.is_empty() {
+                    let warn = text.starts_with('!');
+                    ui.label(
+                        egui::RichText::new(text).color(if warn {
+                            egui::Color32::from_rgb(255, 140, 60)
+                        } else {
+                            egui::Color32::from_rgb(120, 220, 160)
+                        }),
+                    );
+                }
+                if ui.button("Clear").clicked() {
+                    self.sketch = model::Sketch::new();
+                    self.tool = Tool::None;
+                    self.sketch_last_point = None;
+                    self.selected.clear();
+                    self.hover = None;
+                    self.last_status = None;
+                    self.sketch_dirty = true;
+                }
+            }
+        });
+    }
 }
 
 /// Overlay geometry split by render color: normal sketch lines and the
@@ -617,6 +732,15 @@ fn click_routes_to_sketch(mode: Mode) -> bool {
     mode == Mode::Sketch
 }
 
+/// Menu item lists, shared by `menu_bar` and the tests.
+fn edit_menu_items() -> Vec<&'static str> {
+    vec!["Delete selected"]
+}
+
+fn sketch_menu_items() -> Vec<&'static str> {
+    vec!["Line", "Circle", "Clear sketch"]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +751,14 @@ mod tests {
             model::SketchEntity::Line { id, .. } => *id,
             _ => unreachable!("line_id on non-line"),
         }
+    }
+
+    #[test]
+    fn menu_bar_has_edit_and_sketch_menus() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        assert_eq!(edit_menu_items(), vec!["Delete selected"]);
+        assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Clear sketch"]);
     }
 
     #[test]
@@ -914,7 +1046,7 @@ mod tests {
             .wgpu()
             .build_eframe(|_cc| ViewApp::default());
 
-        harness.get_by_label("Sketch").click();
+        harness.get_by_label("Sketch mode").click();
         harness.run();
         harness.get_by_label("Line").click();
         harness.run();
@@ -963,7 +1095,7 @@ mod tests {
             .wgpu()
             .build_eframe(|_cc| ViewApp::default());
 
-        harness.get_by_label("Sketch").click();
+        harness.get_by_label("Sketch mode").click();
         harness.run();
         harness.get_by_label("Line").click();
         harness.run();
@@ -1002,77 +1134,8 @@ impl eframe::App for ViewApp {
         );
         // All egui chrome comes first: the UI must work (and be testable)
         // even when the wgpu render state is unavailable.
-        ui.menu_button("File", |ui| {
-            if ui.button("Export STL…").clicked() {
-                self.export_stl_dialog();
-            }
-            if ui.button("Quit").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
-
-        // Mode + tool toolbar.
-        ui.horizontal(|ui| {
-            // The button shows the mode you'd switch TO, not the current one.
-            let mode_label = match self.mode {
-                Mode::Orbit => "Sketch",
-                Mode::Sketch => "3D",
-            };
-            if ui.add(egui::Button::new(mode_label).selected(self.mode == Mode::Sketch)).clicked() {
-                match self.mode {
-                    Mode::Orbit => self.enter_sketch(),
-                    Mode::Sketch => self.mode = Mode::Orbit,
-                }
-            }
-            if self.mode == Mode::Sketch {
-                ui.separator();
-                let line_btn = egui::Button::new("Line").selected(self.tool == Tool::Line);
-                if ui.add(line_btn).clicked() {
-                    self.tool = Tool::Line;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
-                }
-                let circle_btn = egui::Button::new("Circle").selected(self.tool == Tool::Circle);
-                if ui.add(circle_btn).clicked() {
-                    self.tool = Tool::Circle;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
-                }
-                ui.separator();
-                ui.label("plane");
-                for (label, plane) in [
-                    ("XY", model::Plane::XY),
-                    ("YZ", model::Plane::YZ),
-                    ("XZ", model::Plane::XZ),
-                ] {
-                    let selected = self.sketch.plane == plane;
-                    if ui.add(egui::Button::new(label).selected(selected)).clicked() {
-                        self.select_plane(plane);
-                    }
-                }
-                ui.separator();
-                let text = status_text(self.last_status);
-                if !text.is_empty() {
-                    let warn = text.starts_with('!');
-                    ui.label(
-                        egui::RichText::new(text).color(if warn {
-                            egui::Color32::from_rgb(255, 140, 60)
-                        } else {
-                            egui::Color32::from_rgb(120, 220, 160)
-                        }),
-                    );
-                }
-                if ui.button("Clear").clicked() {
-                    self.sketch = model::Sketch::new();
-                    self.tool = Tool::None;
-                    self.sketch_last_point = None;
-                    self.selected.clear();
-                    self.hover = None;
-                    self.last_status = None;
-                    self.sketch_dirty = true;
-                }
-            }
-        });
+        self.menu_bar(ui);
+        self.toolbar(ui);
 
         // Dimension panel (sketch mode only): floating window, right side.
         if self.mode == Mode::Sketch {
