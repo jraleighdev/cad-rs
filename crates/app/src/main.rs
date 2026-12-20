@@ -233,8 +233,13 @@ impl ViewApp {
                 let p = self.sketch.add_point(pos.0, pos.1);
                 if let Some(a) = self.sketch_last_point {
                     self.sketch.add_line(a, p);
+                    // One-shot tool: a completed line disarms back to select
+                    // mode, so empty-space drags become box selections again.
+                    self.tool = Tool::None;
+                    self.sketch_last_point = None;
+                } else {
+                    self.sketch_last_point = Some(p);
                 }
-                self.sketch_last_point = Some(p);
                 self.re_solve();
             }
             Tool::Circle => match self.sketch_last_point {
@@ -247,6 +252,8 @@ impl ViewApp {
                     let r = ((pos.0 - cx).powi(2) + (pos.1 - cy).powi(2)).sqrt().max(0.5);
                     self.sketch.add_circle(c, r);
                     self.sketch_last_point = None;
+                    // One-shot: completed circle disarms.
+                    self.tool = Tool::None;
                     self.re_solve();
                 }
             },
@@ -286,7 +293,7 @@ impl ViewApp {
                 let (x, y) = self.sketch.point_pos(*id);
                 ((x - pos.0).powi(2) + (y - pos.1).powi(2)) as i64
             });
-        self.drag_moved = self.dragging.is_some();
+        self.drag_moved = self.dragging.is_some() || self.box_select.is_some();
         if self.dragging.is_some() {
             self.selected.clear();
         } else if self.hover_target(pos).is_none() {
@@ -318,6 +325,7 @@ impl ViewApp {
     }
 
     /// Pointer release: finishes a point drag or a box selection.
+    #[cfg(test)] // ui() inlines the drag/box end; tests exercise this state machine
     fn pointer_release(&mut self) {
         self.dragging = None;
         if let Some((start, end)) = self.box_select.take() {
@@ -900,8 +908,57 @@ mod tests {
     // sketch mode and clicking with the Line tool MUST create a line.
     // Skipped unless E2E=1: needs a GPU adapter (wgpu headless).
     #[test]
-    fn line_tool_clicks_create_line_e2e() {
+    fn box_drag_selects_entities_e2e() {
         let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+
+        harness.get_by_label("Sketch").click();
+        harness.run();
+        harness.get_by_label("Line").click();
+        harness.run();
+
+        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(400.0, 300.0));
+        harness.run();
+
+        // Box-drag around the line: press empty space, drag, release.
+        harness.hover_at(egui::Pos2::new(200.0, 150.0));
+        harness.run_steps(2);
+        harness.drag_at(egui::Pos2::new(200.0, 150.0));
+        harness.run_steps(2);
+        harness.hover_at(egui::Pos2::new(500.0, 400.0));
+        harness.run_steps(2);
+        harness.drop_at(egui::Pos2::new(500.0, 400.0));
+        harness.run();
+
+        let app = harness.state_mut();
+        assert!(
+            app.selected.contains(&Selection::Line(app.sketch.entities[0].id())),
+            "box drag should select the enclosed line, selected={:?}",
+            app.selected
+        );
+    }
+
+    #[test]
+    fn line_tool_clicks_create_line_e2e() {        let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(800.0, 600.0))
             .wgpu()
             .build_eframe(|_cc| ViewApp::default());
@@ -1168,11 +1225,15 @@ impl eframe::App for ViewApp {
         let mut press_started = false;
         let mut released = false;
         let mut down = false;
+        let mut release_screen: Option<egui::Pos2> = None;
         ui.ctx().input(|i| {
             let p = &i.pointer;
             down = p.primary_down();
             press_started = down && !self.was_primary_down;
             released = !down && self.was_primary_down;
+            if released {
+                release_screen = p.hover_pos();
+            }
             if self.mode == Mode::Orbit
                 && p.primary_down()
             {
@@ -1302,20 +1363,46 @@ impl eframe::App for ViewApp {
         }
 
         // Drag-to-solve: press near a point grabs it; motion re-solves with
-        // that param marked dragged; release ends the drag.
+        // that param marked dragged; release ends the drag. Box release is
+        // separate — a box never sets `dragging`.
         if self.mode == Mode::Sketch && self.tool == Tool::None {
+            if std::env::var("CAD_DEBUG").is_ok() {
+                eprintln!(
+                    "DBG: press={press_started} released={released} down={down} cursor={cursor_plane:?} box={:?} drag={:?} hover={:?} mode={:?}",
+                    self.box_select, self.dragging,
+                    ui.ctx().input(|i| i.pointer.hover_pos()), self.mode
+                );
+            }
             if press_started
                 && let Some(plane_pos) = cursor_plane
             {
                 self.pointer_press(plane_pos);
             }
-            if self.dragging.is_some() {
-                if let Some(plane_pos) = cursor_plane {
-                    self.pointer_move(plane_pos);
-                }
-                if released {
-                    self.pointer_release();
+            if (self.dragging.is_some() || self.box_select.is_some())
+                && let Some(plane_pos) = cursor_plane
+            {
+                self.pointer_move(plane_pos);
+            }
+            if released {
+                if self.dragging.take().is_some() {
                     self.drag_moved = false;
+                } else if let Some((start, _)) = self.box_select.take() {
+                    // The release position is the final box corner; a
+                    // zero-area box (plain click) selects nothing.
+                    let end = release_screen
+                        .and_then(|sp| {
+                            let ndc = glam::Vec2::new(
+                                2.0 * (sp.x - rect.left()) / rect.width() - 1.0,
+                                1.0 - 2.0 * (sp.y - rect.top()) / rect.height(),
+                            );
+                            let (origin, dir) =
+                                self.camera.view_ray(ndc, rect.aspect_ratio());
+                            ray_plane_uv(origin, dir, self.sketch.plane)
+                        })
+                        .unwrap_or(start);
+                    self.box_select(start, end);
+                    self.drag_moved = false;
+                    self.sketch_dirty = true;
                 }
             }
         }
