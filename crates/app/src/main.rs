@@ -556,18 +556,19 @@ impl ViewApp {
             .show(ui, |ui| {
                 ui.heading("Feature Tree");
                 for (i, row) in feature_tree_rows().into_iter().enumerate() {
-                    let label = "    ".repeat(i) + row;
-                    if ui
-                        .add(egui::Button::selectable(
-                            row == "Sketch 1" && self.mode == Mode::Sketch,
-                            label,
-                        ))
-                        .clicked()
-                        && row == "Sketch 1"
-                        && self.mode != Mode::Sketch
-                    {
-                        self.enter_sketch();
-                    }
+                    ui.indent(i.to_string(), |ui| {
+                        if ui
+                            .add(egui::Button::selectable(
+                                row == "Sketch 1" && self.mode == Mode::Sketch,
+                                row,
+                            ))
+                            .clicked()
+                            && row == "Sketch 1"
+                            && self.mode != Mode::Sketch
+                        {
+                            self.enter_sketch();
+                        }
+                    });
                 }
             });
     }
@@ -957,6 +958,23 @@ mod tests {
     #[test]
     fn feature_tree_shows_part_feature_sketch() {
         assert_eq!(feature_tree_rows(), vec!["Part", "Feature 1", "Sketch 1"]);
+    }
+
+    #[test]
+    fn shell_panels_render_and_tree_click_enters_sketch_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.run();
+        // Tree rows are reachable.
+        harness.get_by_label("Sketch 1").click();
+        harness.run();
+        assert!(matches!(harness.state().mode, Mode::Sketch));
+        // Toolbar is context-aware: Line tool exists now.
+        harness.get_by_label("Line").click();
+        harness.run();
+        assert_eq!(harness.state().tool, Tool::Line);
     }
 
     #[test]
