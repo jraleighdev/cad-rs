@@ -300,10 +300,12 @@ impl Sketch {
                 }
             }
             SketchConstraint::Diameter { circle, .. } => {
+                // Works on circles and arcs alike: the solver derives an
+                // arc's radius from |start − center|.
                 if !self
                     .entities
                     .iter()
-                    .any(|e| matches!(e, SketchEntity::Circle { id, .. } if *id == circle))
+                    .any(|e| matches!(e, SketchEntity::Circle { id, .. } | SketchEntity::Arc { id, .. } if *id == circle))
                 {
                     return Err(SketchError::UnknownEntity);
                 }

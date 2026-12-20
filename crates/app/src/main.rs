@@ -742,6 +742,16 @@ impl ViewApp {
                 _ => None,
             })
             .nth(1);
+        // Two selected points: offer Coincident (merges them on solve).
+        if let [Selection::Point(a), Selection::Point(b)] = self.selected[..] {
+            return vec![model::SketchConstraint::Coincident { a, b }];
+        }
+        // A selected arc: offer Diameter at its current size.
+        if let [Selection::Arc(id)] = self.selected[..] {
+            let (c, a, _) = self.sketch.arc_points(id);
+            let r = ((a.0 - c.0).powi(2) + (a.1 - c.1).powi(2)).sqrt();
+            return vec![model::SketchConstraint::Diameter { circle: id, value: 2.0 * r }];
+        }
         match (first_line, second_line) {
             (Some(l), None) => vec![
                 model::SketchConstraint::Horizontal { line: l },
@@ -782,7 +792,11 @@ impl ViewApp {
     /// Add a dimension to the current selection at its current size.
     fn add_dimension_to_selection(&mut self) {        let Some(sel) = self.selected.first().copied() else { return };
         let constraint = match sel {
-            Selection::Arc(_) => return, // arc dimensions deferred
+            Selection::Arc(id) => {
+                let (c, a, _) = self.sketch.arc_points(id);
+                let r = ((a.0 - c.0).powi(2) + (a.1 - c.1).powi(2)).sqrt();
+                model::SketchConstraint::Diameter { circle: id, value: 2.0 * r }
+            }
             Selection::Line(id) => {
                 let Some((a, b)) = self.sketch.entities.iter().find_map(|e| match *e {
                     model::SketchEntity::Line { id: i, p1, p2 } if i == id => Some((p1, p2)),
@@ -1112,6 +1126,12 @@ impl ViewApp {
                                     model::SketchConstraint::EqualLength { .. } => "=".to_string(),
                                     model::SketchConstraint::Angle { degrees, .. } => {
                                         format!("{:.0}°", degrees)
+                                    }
+                                    model::SketchConstraint::Coincident { .. } => {
+                                        "coincid".to_string()
+                                    }
+                                    model::SketchConstraint::Diameter { .. } => {
+                                        "⌀".to_string()
                                     }
                                     _ => continue,
                                 };
@@ -1696,6 +1716,49 @@ mod tests {
         app.delete_selected();
         assert_eq!(app.sketch.entities.len(), 0, "arc deleted");
         assert_eq!(app.sketch.points.len(), 0, "arc points swept");
+    }
+
+    #[test]
+    fn coincident_button_for_two_points() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(10.0, 10.0);
+        let b = app.sketch.add_point(30.0, 30.0);
+        app.selected = vec![Selection::Point(a), Selection::Point(b)];
+        let cs = app.constraints_for_selection();
+        assert!(
+            cs.iter().any(
+                |c| matches!(c, model::SketchConstraint::Coincident { a: x, b: y } if (*x, *y) == (a, b))
+            ),
+            "two selected points should offer Coincident, got {cs:?}"
+        );
+        // Applying it merges the positions on solve.
+        let _ = app.sketch.add_constraint(cs[0].clone());
+        app.re_solve();
+        assert_eq!(app.sketch.point_pos(a), app.sketch.point_pos(b));
+    }
+
+    #[test]
+    fn arc_selection_adds_diameter() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(0.0, 0.0);
+        let a = app.sketch.add_point(20.0, 0.0);
+        let b = app.sketch.add_point(0.0, 20.0);
+        let arc = app.sketch.add_arc(c, a, b);
+        app.selected = vec![Selection::Arc(arc)];
+        // "Add Dimension" on an arc → Diameter at current size.
+        app.add_dimension_to_selection();
+        let dia = app
+            .sketch
+            .constraints
+            .iter()
+            .find(|c| matches!(c, model::SketchConstraint::Diameter { .. }))
+            .expect("diameter added for arc selection");
+        let model::SketchConstraint::Diameter { circle, value } = *dia else { unreachable!() };
+        assert_eq!(circle, arc);
+        assert!((value - 40.0).abs() < 1e-6, "current diameter, got {value}");
+        assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
     }
 
     #[test]

@@ -385,3 +385,23 @@ fn arc_solves_with_start_end_center() {
         SolveStatus::SolvedOk { .. }
     ));
 }
+
+#[test]
+fn diameter_constraint_accepts_arc_and_edits() {
+    let mut sk = Sketch::new();
+    let c = sk.add_point(0.0, 0.0);
+    let a = sk.add_point(20.0, 0.0);
+    let b = sk.add_point(0.0, 20.0);
+    let arc = sk.add_arc(c, a, b);
+    // Diameter = 40 at add time.
+    let idx = sk
+        .add_constraint(SketchConstraint::Diameter { circle: arc, value: 40.0 })
+        .expect("diameter accepted on arc");
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    // Edit the diameter to 20: the solver moves the geometry to fit.
+    sk.set_dimension(idx, 20.0).unwrap();
+    assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
+    let (cc, (au, av), _) = sk.arc_points(arc);
+    let r = ((au - cc.0).powi(2) + (av - cc.1).powi(2)).sqrt();
+    assert!((r - 10.0).abs() < 1e-6, "radius after edit: {r}");
+}
