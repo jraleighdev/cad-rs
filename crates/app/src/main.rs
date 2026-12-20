@@ -732,6 +732,11 @@ fn click_routes_to_sketch(mode: Mode) -> bool {
     mode == Mode::Sketch
 }
 
+/// Title of the right properties panel (formerly the Dimensions window).
+fn properties_panel_title() -> &'static str {
+    "Dimensions"
+}
+
 /// Menu item lists, shared by `menu_bar` and the tests.
 fn edit_menu_items() -> Vec<&'static str> {
     vec!["Delete selected"]
@@ -769,6 +774,12 @@ mod tests {
         app.enter_sketch();
         assert_eq!(edit_menu_items(), vec!["Delete selected"]);
         assert_eq!(sketch_menu_items(), vec!["Line", "Circle", "Clear sketch"]);
+    }
+
+    #[test]
+    fn properties_panel_heading_is_dimensions() {
+        // The panel's title text, rendered as a fixed right panel (not a window).
+        assert_eq!(properties_panel_title(), "Dimensions");
     }
 
     #[test]
@@ -1158,14 +1169,17 @@ impl eframe::App for ViewApp {
         self.menu_bar(ui);
         self.toolbar(ui);
 
-        // Dimension panel (sketch mode only): floating window, right side.
+        // Properties panel (sketch mode only): fixed right side panel,
+        // body moved verbatim from the old floating Dimensions window.
         if self.mode == Mode::Sketch {
             let mut re_solve_needed = false;
             let constraints = self.sketch.constraints.clone();
-            egui::Window::new("Dimensions")
-                .anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0])
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
+            egui::Panel::right("Properties")
+                .resizable(true)
+                .default_size(220.0)
+                .show(ui, |ui| {
+                    ui.heading(properties_panel_title());
+
                     for (idx, c) in constraints.iter().enumerate() {
                         let failed = self.sketch.failed_constraints.contains(&idx);
                         ui.horizontal(|ui| {
