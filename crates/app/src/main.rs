@@ -64,6 +64,9 @@ struct ViewApp {
     /// drags that started on panels (resize handles, tree rows) must not
     /// orbit/pan the camera.
     viewport_drag: bool,
+    /// The viewport surface rect as of last paint — the click surface
+    /// pointer gestures are gated against.
+    viewport_rect: Option<egui::Rect>,
     last_status: Option<model::SolveStatus>,
 }
 
@@ -664,18 +667,6 @@ impl ViewApp {
                         self.select_plane(plane);
                     }
                 }
-                ui.separator();
-                let text = status_text(self.last_status);
-                if !text.is_empty() {
-                    let warn = text.starts_with('!');
-                    ui.label(
-                        egui::RichText::new(text).color(if warn {
-                            egui::Color32::from_rgb(255, 140, 60)
-                        } else {
-                            egui::Color32::from_rgb(120, 220, 160)
-                        }),
-                    );
-                }
                 if ui.button("Clear").clicked() {
                     self.sketch = model::Sketch::new();
                     self.tool = Tool::None;
@@ -685,6 +676,19 @@ impl ViewApp {
                     self.last_status = None;
                     self.sketch_dirty = true;
                 }
+            }
+            // Solve status: always visible, regardless of mode.
+            let text = status_text(self.last_status);
+            if !text.is_empty() {
+                ui.separator();
+                let warn = text.starts_with('!');
+                ui.label(
+                    egui::RichText::new(text).color(if warn {
+                        egui::Color32::from_rgb(255, 140, 60)
+                    } else {
+                        egui::Color32::from_rgb(120, 220, 160)
+                    }),
+                );
             }
         });
     }
@@ -1018,6 +1022,47 @@ mod tests {
         assert!(
             (yaw0 - yaw1).abs() < 1e-4,
             "panel resize rotated the model: {yaw0} -> {yaw1}"
+        );
+    }
+
+    #[test]
+    fn status_label_visible_in_orbit_mode_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Line").click();
+        harness.run();
+        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(400.0, 300.0));
+        harness.run();
+        // Back to orbit mode: the solve status stays visible ("always").
+        harness.get_by_label("3D mode").click();
+        harness.run();
+        assert!(matches!(harness.state().mode, Mode::Orbit));
+        let status = harness.get_by_label_contains("dof");
+        use egui_kittest::kittest::NodeT as _;
+        assert!(
+            status.accesskit_node().bounding_box().is_some(),
+            "solve status not visible in orbit mode"
         );
     }
 
@@ -1473,6 +1518,7 @@ impl eframe::App for ViewApp {
         // games, buttons always work, viewport always clickable.
         let rect = ui.available_rect_before_wrap();
         let viewport = ui.allocate_rect(rect, egui::Sense::click());
+        self.viewport_rect = Some(rect);
 
         // Camera input: orbit/pan/zoom in 3D mode; pan/zoom in sketch mode.
         let mut orbit = (0.0, 0.0);
@@ -1511,8 +1557,15 @@ impl eframe::App for ViewApp {
                 pan = (d.x, d.y);
             } else {
                 // Esc or right-click cancels the active tool / chain;
-                // Delete removes the selected entity.
-                if i.key_pressed(egui::Key::Escape) || p.secondary_clicked() {
+                // Delete removes the selected entity. Right-click only
+                // cancels when it happens inside the viewport — a click on
+                // a panel is that panel's business.
+                if i.key_pressed(egui::Key::Escape)
+                    || (p.secondary_clicked()
+                        && hover_screen.is_some_and(|h| {
+                            self.viewport_rect.is_some_and(|r| r.contains(h))
+                        }))
+                {
                     cancelled = true;
                 }
                 if !self.selected.is_empty() && i.key_pressed(egui::Key::Delete) {
@@ -1739,6 +1792,7 @@ impl eframe::App for ViewApp {
         }
 
         // In sketch mode hide the solid; show only grid + sketch overlay.
-        self.viewport.paint(ui, render_state, &self.camera, self.mode == Mode::Orbit);
+        self.viewport
+            .paint(ui, render_state, rect, &self.camera, self.mode == Mode::Orbit);
     }
 }

@@ -535,10 +535,13 @@ impl Viewport {
         &mut self,
         ui: &mut egui::Ui,
         render_state: &egui_wgpu::RenderState,
+        rect: egui::Rect,
         camera: &Camera,
         draw_solid: bool,
     ) {
-        let rect = ui.max_rect();
+        // The caller's viewport surface rect (after the side panels), not
+        // ui.max_rect(): painting the full window would draw over the panels
+        // and put the scene at a different scale than the pointer mapping.
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
