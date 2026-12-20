@@ -151,15 +151,20 @@ impl ViewApp {
         let mut highlighted: Vec<[f32; 3]> = Vec::new();
 
         // Point markers: a small cross per sketch point, so a placed but
-        // unconnected point is visible.
+        // unconnected point is visible; selected points highlight.
         for p in &self.sketch.points {
             let (x, y) = self.sketch.point_pos(p.id);
             let w = self.sketch.plane.to_world(x, y);
             let (x, y, z) = (w[0] as f32, w[1] as f32, w[2] as f32);
             const M: f32 = 2.0; // marker arm, mm
+            let dest = if self.selected.contains(&Selection::Point(p.id)) {
+                &mut highlighted
+            } else {
+                &mut segs
+            };
             for (dx, dy) in [(-M, -M), (M, -M), (M, M), (-M, M)] {
-                segs.push([x + dx, y + dy, z]);
-                segs.push([x, y, z]);
+                dest.push([x + dx, y + dy, z]);
+                dest.push([x, y, z]);
             }
         }
 
@@ -567,10 +572,8 @@ impl ViewApp {
     fn delete_selected(&mut self) {
         for sel in self.selected.drain(..) {
             match sel {
-                Selection::Line(id) | Selection::Circle(id) | Selection::Arc(id) => {
-                    self.sketch.remove_entity(id)
-                }
-                Selection::Point(_) => {}
+                Selection::Line(id) | Selection::Circle(id) | Selection::Arc(id)
+                | Selection::Point(id) => self.sketch.remove_entity(id),
             }
         }
         self.re_solve();
@@ -704,6 +707,11 @@ impl ViewApp {
             let (x, y) = self.sketch.point_pos(pid);
             x >= u_min && x <= u_max && y >= v_min && y <= v_max
         };
+        for p in &self.sketch.points {
+            if inside(p.id) && !self.selected.contains(&Selection::Point(p.id)) {
+                self.selected.push(Selection::Point(p.id));
+            }
+        }
         for e in &self.sketch.entities {
             let hit = match *e {
                 model::SketchEntity::Line { p1, p2, .. } => inside(p1) || inside(p2),
@@ -1109,7 +1117,7 @@ impl ViewApp {
                             Selection::Line(_) => "line selected — H/V or Add Distance",
                             Selection::Circle(_) => "circle selected — Add Diameter",
                             Selection::Arc(_) => "arc selected — drag endpoints to reshape",
-                            Selection::Point(_) => "point selected — drag to move",
+                            Selection::Point(_) => "point selected — drag to move; add a second point for coincid",
                         },
                         n if n >= 2 => "multiple selected — box or click to change",
                         _ => "click an entity to select",
@@ -1759,6 +1767,45 @@ mod tests {
         assert_eq!(circle, arc);
         assert!((value - 40.0).abs() < 1e-6, "current diameter, got {value}");
         assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
+    }
+
+    #[test]
+    fn selected_point_marker_highlights() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(10.0, 10.0);
+        app.selected = vec![Selection::Point(a)];
+        let g = app.sketch_segments(None);
+        // The selected point's cross must be in the highlighted channel.
+        let near = |p: &[f32; 3]| (p[0] - 10.0).abs() < 4.0 && (p[1] - 10.0).abs() < 4.0;
+        assert!(g.highlighted.iter().any(near), "selected point cross highlighted");
+        assert!(!g.normal.iter().any(near), "selected point cross not in normal channel");
+    }
+
+    #[test]
+    fn box_select_includes_bare_points() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(20.0, 20.0);
+        app.box_select((0.0, 0.0), (40.0, 40.0));
+        assert!(
+            app.selected.contains(&Selection::Point(a)),
+            "bare point should be box-selectable, selected={:?}",
+            app.selected
+        );
+    }
+
+    #[test]
+    fn delete_selected_point_cascades() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.sketch.add_line(a, b);
+        app.selected = vec![Selection::Point(a)];
+        app.delete_selected();
+        assert_eq!(app.sketch.entities.len(), 0, "dependent line removed");
+        assert_eq!(app.sketch.points.len(), 1, "point a removed, b survives bare");
     }
 
     #[test]
