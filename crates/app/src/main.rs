@@ -43,7 +43,6 @@ enum Selection {
     Point(u32),
 }
 
-#[derive(Default)]
 struct ViewApp {
     camera: Camera,
     viewport: viewport::Viewport,
@@ -54,7 +53,10 @@ struct ViewApp {
     sketch_dirty: bool,
     /// Last placed point, for chaining lines and centering circles.
     sketch_last_point: Option<u32>,
-    /// Current selection (multi: click-stacking and box-select).
+    /// View > Show planes toggle for the origin-plane squares.
+    show_planes: bool,
+    /// One-time upload guard for the constant plane geometry.
+    planes_uploaded: bool,    /// Current selection (multi: click-stacking and box-select).
     selected: Vec<Selection>,
     /// Hover preview: nearest point/entity within the pick radius.
     hover: Option<Selection>,
@@ -83,6 +85,40 @@ struct ViewApp {
     polygon_vertices: usize,
     polygon_base: (usize, usize),
     last_status: Option<model::SolveStatus>,
+}
+
+impl Default for ViewApp {
+    /// `show_planes` defaults on (planes visible); everything else to its
+    /// natural empty value.
+    fn default() -> Self {
+        Self {
+            camera: Camera::default(),
+            viewport: viewport::Viewport::default(),
+            shape: None,
+            mode: Mode::default(),
+            tool: Tool::default(),
+            sketch: model::Sketch::default(),
+            sketch_dirty: false,
+            sketch_last_point: None,
+            show_planes: true,
+            planes_uploaded: false,
+            selected: Vec::new(),
+            hover: None,
+            box_select: None,
+            dragging: None,
+            drag_moved: false,
+            was_primary_down: false,
+            viewport_drag: false,
+            viewport_rect: None,
+            arc_stage: 0,
+            arc_start: None,
+            arc_base: (0, 0),
+            polygon_start: None,
+            polygon_vertices: 0,
+            polygon_base: (0, 0),
+            last_status: None,
+        }
+    }
 }
 
 impl ViewApp {
@@ -2863,6 +2899,14 @@ impl eframe::App for ViewApp {
             self.sketch_dirty = false;
         }
 
+        // One-time upload of the constant origin-plane geometry; the View
+        // menu's Show planes toggle only gates drawing.
+        if !self.planes_uploaded {
+            let (fills, edges) = plane_geometry();
+            self.viewport.set_planes(fills, edges);
+            self.planes_uploaded = true;
+        }
+
         // The 3D viewport is the only part that needs the GPU.
         let Some(render_state) = frame.wgpu_render_state() else {
             return; // no GPU: grid/solid unavailable, but the UI above still worked
@@ -2871,13 +2915,14 @@ impl eframe::App for ViewApp {
         // No startup demo solid: a new part starts empty — sketch first,
         // extrude later (the extrude pipeline will populate the scene).
 
-        // In sketch mode hide the solid; show only grid + sketch overlay.
+        // Planes draw in both modes; the solid only in orbit mode.
         self.viewport.paint(
             ui,
             render_state,
             rect,
             &self.camera,
             self.mode == Mode::Orbit,
+            self.show_planes,
         );
     }
 }

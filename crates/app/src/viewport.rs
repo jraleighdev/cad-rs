@@ -83,6 +83,12 @@ pub struct ViewportState {
     hover_pipeline: wgpu::RenderPipeline,
     hover_vb: wgpu::Buffer,
     hover_count: u32,
+    plane_pipeline: wgpu::RenderPipeline,
+    plane_edge_pipeline: wgpu::RenderPipeline,
+    plane_vb: wgpu::Buffer,
+    plane_count: u32,
+    plane_edge_vb: wgpu::Buffer,
+    plane_edge_count: u32,
     uploaded_version: u64,
 }
 
@@ -220,6 +226,61 @@ impl ViewportState {
             wgpu::CompareFunction::Always,
         );
 
+        // Plane fills: translucent triangles, depth-tested against the solid
+        // (no depth write) so a part occludes the planes behind it.
+        let plane_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("plane pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_line"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 0,
+                    }],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_plane"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: render_state.target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let plane_edge_pipeline = make_line_pipeline(device,
+            render_state,
+            &shader,
+            &pipeline_layout,
+            depth_format,
+            "plane edge pipeline",
+            "fs_plane_edge",
+            wgpu::CompareFunction::LessEqual,
+        );
+
         let empty = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("empty vb"),
             size: 1,
@@ -233,6 +294,8 @@ impl ViewportState {
             sketch_pipeline,
             highlight_pipeline,
             hover_pipeline,
+            plane_pipeline,
+            plane_edge_pipeline,
             bind_group,
             uniform,
             mesh_vb: empty.clone(),
@@ -242,6 +305,10 @@ impl ViewportState {
             edge_count: 0,
             sketch_vb: empty.clone(),
             sketch_count: 0,
+            plane_vb: empty.clone(),
+            plane_count: 0,
+            plane_edge_vb: empty.clone(),
+            plane_edge_count: 0,
             highlight_vb: empty.clone(),
             highlight_count: 0,
             hover_vb: empty,
@@ -313,6 +380,21 @@ impl ViewportState {
         self.hover_count = segments.len() as u32;
     }
 
+    fn upload_planes(&mut self, device: &wgpu::Device, fills: &[[f32; 3]], edges: &[[f32; 3]]) {
+        self.plane_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("plane vb"),
+            contents: bytemuck::cast_slice(fills),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.plane_count = fills.len() as u32;
+        self.plane_edge_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("plane edge vb"),
+            contents: bytemuck::cast_slice(edges),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.plane_edge_count = edges.len() as u32;
+    }
+
     fn upload_highlight(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
         self.highlight_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("highlight vb"),
@@ -333,6 +415,7 @@ struct Uniforms {
 struct PaintJob {
     view_proj: [[f32; 4]; 4],
     draw_solid: bool,
+    show_planes: bool,
 }
 
 impl CallbackTrait for PaintJob {
@@ -377,6 +460,18 @@ impl CallbackTrait for PaintJob {
             render_pass.set_pipeline(&state.line_pipeline);
             render_pass.set_vertex_buffer(0, state.edge_vb.slice(..));
             render_pass.draw(0..state.edge_count, 0..1);
+        }
+        // Origin planes: fills blend, then opaque edges — both before the
+        // sketch/highlight/hover overlays so sketch lines stay on top.
+        if self.show_planes && state.plane_count > 0 {
+            render_pass.set_pipeline(&state.plane_pipeline);
+            render_pass.set_vertex_buffer(0, state.plane_vb.slice(..));
+            render_pass.draw(0..state.plane_count, 0..1);
+        }
+        if self.show_planes && state.plane_edge_count > 0 {
+            render_pass.set_pipeline(&state.plane_edge_pipeline);
+            render_pass.set_vertex_buffer(0, state.plane_edge_vb.slice(..));
+            render_pass.draw(0..state.plane_edge_count, 0..1);
         }
         if state.sketch_count > 0 {
             render_pass.set_pipeline(&state.sketch_pipeline);
@@ -455,7 +550,20 @@ fn fs_highlight(_in: LineOut) -> @location(0) vec4<f32> {
 fn fs_hover(_in: LineOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.95, 0.95, 0.4, 1.0);
 }
+
+@fragment
+fn fs_plane(_in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.82, 0.82, 0.82, 0.5); // translucent fill
+}
+
+@fragment
+fn fs_plane_edge(_in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.62, 0.62, 0.62, 1.0); // opaque darker edge
+}
 "#;
+
+/// Fill + edge vertex lists for the static plane geometry.
+type PlanePair = (Arc<Vec<[f32; 3]>>, Arc<Vec<[f32; 3]>>);
 
 /// Owns the GPU viewport and draws it inside a central panel each frame.
 #[derive(Default)]
@@ -467,12 +575,15 @@ pub struct Viewport {
     pending_sketch: Option<Arc<Vec<[f32; 3]>>>,
     pending_highlight: Option<Arc<Vec<[f32; 3]>>>,
     pending_hover: Option<Arc<Vec<[f32; 3]>>>,
+    pending_planes: Option<PlanePair>,
     sketch_version: u64,
     /// Whether GPU state has been registered with the egui_wgpu renderer.
     ready: bool,
 }
 
 impl Viewport {
+    /// Opaque light-grey workspace background behind the 3D scene.
+    pub const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0xd8, 0xd8, 0xd8);
     /// Registers pipelines and buffers with the renderer. Idempotent.
     pub fn init(&mut self, render_state: &egui_wgpu::RenderState) {
         if self.ready {
@@ -500,6 +611,11 @@ impl Viewport {
         self.sketch_version += 1;
     }
 
+    /// Swap in the static origin-plane geometry (fill triangles, edge
+    /// segments); the next paint uploads it. Constant geometry — set once.
+    pub fn set_planes(&mut self, fills: Vec<[f32; 3]>, edges: Vec<[f32; 3]>) {
+        self.pending_planes = Some((Arc::new(fills), Arc::new(edges)));
+    }
     /// Swap in a new scene; the next paint uploads it to the GPU.
     /// Populates the 3D scene; currently only the future extrude pipeline
     /// will call it (the startup demo solid was removed).
@@ -517,6 +633,7 @@ impl Viewport {
         rect: egui::Rect,
         camera: &Camera,
         draw_solid: bool,
+        show_planes: bool,
     ) {
         // The caller's viewport surface rect (after the side panels), not
         // ui.max_rect(): painting the full window would draw over the panels
@@ -524,6 +641,10 @@ impl Viewport {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
+        // Opaque light-grey workspace background, behind everything the
+        // callback draws (the callback is added after this rect).
+        ui.painter()
+            .rect_filled(rect, 0.0, Self::BACKGROUND);
         if let Some(state) = render_state
             .renderer
             .write()
@@ -537,6 +658,9 @@ impl Viewport {
                     self.pending_edges.as_deref().map(|v| v.as_slice()),
                     self.pending_version,
                 );
+            }
+            if let Some((f, e)) = self.pending_planes.take() {
+                state.upload_planes(&render_state.device, &f, &e);
             }
             if let Some(sk) = self.pending_sketch.take() {
                 state.upload_sketch(&render_state.device, &sk);
@@ -554,6 +678,7 @@ impl Viewport {
             PaintJob {
                 view_proj,
                 draw_solid,
+                show_planes,
             },
         );
         ui.painter().add(callback);
