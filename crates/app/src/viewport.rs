@@ -525,6 +525,9 @@ impl Viewport {
     }
 
     /// Swap in a new scene; the next paint uploads it to the GPU.
+    /// Populates the 3D scene; currently only the future extrude pipeline
+    /// will call it (the startup demo solid was removed).
+    #[allow(dead_code)]
     pub fn set_scene(&mut self, mesh: Option<kernel::Mesh>, edges: Option<Vec<[f32; 3]>>) {
         self.pending_mesh = mesh.map(Arc::new);
         self.pending_edges = edges.map(Arc::new);
