@@ -75,8 +75,6 @@ pub struct ViewportState {
     mesh_index_count: u32,
     edge_vb: wgpu::Buffer,
     edge_count: u32,
-    grid_vb: wgpu::Buffer,
-    grid_count: u32,
     sketch_vb: wgpu::Buffer,
     sketch_count: u32,
     highlight_pipeline: wgpu::RenderPipeline,
@@ -242,8 +240,6 @@ impl ViewportState {
             mesh_index_count: 0,
             edge_vb: empty.clone(),
             edge_count: 0,
-            grid_vb: empty.clone(),
-            grid_count: 0,
             sketch_vb: empty.clone(),
             sketch_count: 0,
             highlight_vb: empty.clone(),
@@ -306,15 +302,6 @@ impl ViewportState {
             usage: wgpu::BufferUsages::VERTEX,
         });
         self.sketch_count = segments.len() as u32;
-    }
-
-    fn upload_grid(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
-        self.grid_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("grid vb"),
-            contents: bytemuck::cast_slice(segments),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        self.grid_count = segments.len() as u32;
     }
 
     fn upload_hover(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
@@ -391,9 +378,6 @@ impl CallbackTrait for PaintJob {
             render_pass.set_vertex_buffer(0, state.edge_vb.slice(..));
             render_pass.draw(0..state.edge_count, 0..1);
         }
-        render_pass.set_pipeline(&state.line_pipeline);
-        render_pass.set_vertex_buffer(0, state.grid_vb.slice(..));
-        render_pass.draw(0..state.grid_count, 0..1);
         if state.sketch_count > 0 {
             render_pass.set_pipeline(&state.sketch_pipeline);
             render_pass.set_vertex_buffer(0, state.sketch_vb.slice(..));
@@ -484,8 +468,6 @@ pub struct Viewport {
     pending_highlight: Option<Arc<Vec<[f32; 3]>>>,
     pending_hover: Option<Arc<Vec<[f32; 3]>>>,
     sketch_version: u64,
-    pending_grid: Option<Arc<Vec<[f32; 3]>>>,
-    grid_version: u64,
     /// Whether GPU state has been registered with the egui_wgpu renderer.
     ready: bool,
 }
@@ -516,12 +498,6 @@ impl Viewport {
     pub fn set_hover(&mut self, segments: Vec<[f32; 3]>) {
         self.pending_hover = Some(Arc::new(segments));
         self.sketch_version += 1;
-    }
-
-    /// Swap in a new grid (line-list segments on the sketch plane).
-    pub fn set_grid(&mut self, segments: Vec<[f32; 3]>) {
-        self.pending_grid = Some(Arc::new(segments));
-        self.grid_version += 1;
     }
 
     /// Swap in a new scene; the next paint uploads it to the GPU.
@@ -570,9 +546,6 @@ impl Viewport {
             }
             if let Some(hv) = self.pending_hover.take() {
                 state.upload_hover(&render_state.device, &hv);
-            }
-            if let Some(g) = self.pending_grid.take() {
-                state.upload_grid(&render_state.device, &g);
             }
         }
         let view_proj = (camera.projection(rect.aspect_ratio()) * camera.view()).to_cols_array_2d();

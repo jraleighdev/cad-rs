@@ -54,8 +54,6 @@ struct ViewApp {
     sketch_dirty: bool,
     /// Last placed point, for chaining lines and centering circles.
     sketch_last_point: Option<u32>,
-    /// Last drawn grid: (plane, center u/v, pitch, divisions).
-    grid_key: Option<(u8, i64, i64, i64, i32)>,
     /// Current selection (multi: click-stacking and box-select).
     selected: Vec<Selection>,
     /// Hover preview: nearest point/entity within the pick radius.
@@ -1335,59 +1333,35 @@ struct OverlayGeometry {
     highlighted: Vec<[f32; 3]>,
 }
 
-/// World (x,y,z) → sketch plane (u,v): dot with the plane's basis vectors.
-fn plane_uv_from_world(plane: model::Plane, w: glam::Vec3) -> (f64, f64) {
-    let (bu, bv) = plane.basis();
-    (
-        w.x as f64 * bu[0] + w.y as f64 * bu[1] + w.z as f64 * bu[2],
-        w.x as f64 * bv[0] + w.y as f64 * bv[1] + w.z as f64 * bv[2],
-    )
-}
-
-/// Grid pitch: the smallest "nice" spacing that keeps ~20–30 divisions
-/// within view at the given camera radius.
-fn nice_pitch(radius: f32) -> f32 {
-    let seq = [1.0, 2.0, 5.0];
-    let mut mag = 1.0f32;
-    loop {
-        for m in seq {
-            let p = mag * m;
-            if p * 20.0 >= radius {
-                return p;
-            }
+/// The three origin planes as render geometry: (fill triangles, edge
+/// segments). Each plane is a 100 mm square (half-size 50) centered at the
+/// origin, corners CCW in plane UV.
+// Wired into the renderer in the plane-pipelines commit; test-covered now.
+#[allow(dead_code)]
+fn plane_geometry() -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    const H: f64 = 50.0;
+    let corners = [(-H, -H), (H, -H), (H, H), (-H, H)];
+    let mut fills = Vec::new();
+    let mut edges = Vec::new();
+    for plane in [model::Plane::XY, model::Plane::YZ, model::Plane::XZ] {
+        let w: Vec<[f32; 3]> = corners
+            .iter()
+            .map(|&(u, v)| {
+                let p = plane.to_world(u, v);
+                [p[0] as f32, p[1] as f32, p[2] as f32]
+            })
+            .collect();
+        for (a, b, c) in [(0, 1, 2), (0, 2, 3)] {
+            fills.push(w[a]);
+            fills.push(w[b]);
+            fills.push(w[c]);
         }
-        mag *= 10.0;
+        for i in 0..4 {
+            edges.push(w[i]);
+            edges.push(w[(i + 1) % 4]);
+        }
     }
-}
-
-/// Line-list grid on a sketch plane, centered at plane coords (cu, cv),
-/// `divisions` cells of `pitch` mm in every direction.
-fn grid_geometry(
-    plane: model::Plane,
-    cu: f64,
-    cv: f64,
-    pitch: f64,
-    divisions: i32,
-) -> Vec<[f32; 3]> {
-    let ext = divisions as f64 * pitch;
-    let (u_min, u_max) = (cu - ext, cu + ext);
-    let (v_min, v_max) = (cv - ext, cv + ext);
-    let mut segs = Vec::new();
-    let mut push = |a: (f64, f64), b: (f64, f64)| {
-        let wa = plane.to_world(a.0, a.1);
-        let wb = plane.to_world(b.0, b.1);
-        segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
-        segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
-    };
-    let n = (2 * divisions + 1) as i64;
-    for i in 0..n {
-        let u = u_min + i as f64 * pitch;
-        let _ = u_max;
-        push((u, v_min), (u, v_max));
-        let v = v_min + i as f64 * pitch;
-        push((u_min, v), (u_max, v));
-    }
-    segs
+    (fills, edges)
 }
 
 /// Compact solver status for the toolbar: empty until the first edit.
@@ -2505,32 +2479,46 @@ mod tests {
     }
 
     #[test]
-    fn grid_pitch_scales_with_camera_radius() {
-        assert_eq!(nice_pitch(150.0), 10.0);
-        assert_eq!(nice_pitch(1000.0), 50.0);
-        assert_eq!(nice_pitch(5.0), 1.0);
-    }
-
-    #[test]
-    fn grid_geometry_lies_on_plane_and_recenters() {
-        // YZ grid: all segments at world x ≈ 0.
-        let segs = grid_geometry(model::Plane::YZ, 10.0, 20.0, 10.0, 15);
-        assert!(!segs.is_empty());
-        assert!(
-            segs.iter().all(|p| p[0].abs() < 1e-3),
-            "YZ grid must be on x=0"
-        );
-        // Recenters around (u=10, v=20): extent covers ±(15*10)=±150.
-        assert!(
-            segs.iter().any(|p| (p[1] - 160.0).abs() < 1e-3),
-            "extent past center"
-        );
-        for p in &segs {
+    fn plane_geometry_produces_three_origin_squares() {
+        let (fills, edges) = plane_geometry();
+        // 3 planes x 2 triangles x 3 vertices fills; 3 planes x 4 segments edges.
+        assert_eq!(fills.len(), 18, "fill vertices");
+        assert_eq!(edges.len(), 24, "edge vertices");
+        let on_exactly_one_axis = |p: &[f32; 3]| {
+            ((p[0].abs() < 1e-4) as u8)
+                + ((p[1].abs() < 1e-4) as u8)
+                + ((p[2].abs() < 1e-4) as u8)
+        };
+        for p in fills.iter().chain(edges.iter()) {
+            assert_eq!(
+                on_exactly_one_axis(p),
+                1,
+                "vertex on exactly one origin plane: {p:?}"
+            );
             assert!(
-                (p[1] - 10.0).abs() <= 155.0 && (p[2] - 20.0).abs() <= 155.0,
-                "segment out of extent: {p:?}"
+                p[0].abs() <= 50.0 && p[1].abs() <= 50.0 && p[2].abs() <= 50.0,
+                "vertex outside the 100 mm square: {p:?}"
             );
         }
+        // Each plane's edges span the full square on its two in-plane axes.
+        assert!(
+            edges
+                .iter()
+                .any(|p| (p[0] - 50.0).abs() < 1e-4 && (p[1] - 50.0).abs() < 1e-4),
+            "XY corner hit"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|p| (p[1] - 50.0).abs() < 1e-4 && (p[2] - 50.0).abs() < 1e-4),
+            "YZ corner hit"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|p| (p[0] - 50.0).abs() < 1e-4 && (p[2] - 50.0).abs() < 1e-4),
+            "XZ corner hit"
+        );
     }
 
     // Real-click reproduction through a headless eframe harness: entering
@@ -2873,31 +2861,6 @@ impl eframe::App for ViewApp {
             let geo = self.sketch_segments(cursor_plane);
             self.viewport.set_sketch(geo.normal, geo.highlighted);
             self.sketch_dirty = false;
-        }
-
-        // Grid: recentered on the camera target, pitch scaled by radius. In
-        // orbit mode a fixed 1 mm XY ground grid.
-        let (grid_plane, cu, cv, pitch, div): (model::Plane, f64, f64, f64, i32) = match self.mode {
-            Mode::Sketch => {
-                let t = self.camera.target;
-                let (tu, tv) = plane_uv_from_world(self.sketch.plane, t);
-                let pitch = nice_pitch(self.camera.radius) as f64;
-                let div = (self.camera.radius / pitch as f32).ceil().max(5.0) as i32;
-                (self.sketch.plane, tu, tv, pitch, div)
-            }
-            Mode::Orbit => (model::Plane::XY, 0.0, 0.0, 1.0, 100),
-        };
-        let grid_key = (
-            grid_plane as u8,
-            (cu * 4.0) as i64,
-            (cv * 4.0) as i64,
-            (pitch * 100.0) as i64,
-            div,
-        );
-        if self.grid_key != Some(grid_key) {
-            self.grid_key = Some(grid_key);
-            self.viewport
-                .set_grid(grid_geometry(grid_plane, cu, cv, pitch, div));
         }
 
         // The 3D viewport is the only part that needs the GPU.
