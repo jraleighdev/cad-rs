@@ -150,22 +150,21 @@ impl ViewApp {
         let mut segs = Vec::new();
         let mut highlighted: Vec<[f32; 3]> = Vec::new();
 
-        // Point markers: a small cross per sketch point, so a placed but
-        // unconnected point is visible; selected points highlight.
+        // Point markers: a circle-with-dot per sketch point, so a placed
+        // but unconnected point is visible; selected points highlight.
         for p in &self.sketch.points {
             let (x, y) = self.sketch.point_pos(p.id);
-            let w = self.sketch.plane.to_world(x, y);
-            let (x, y, z) = (w[0] as f32, w[1] as f32, w[2] as f32);
-            const M: f32 = 2.0; // marker arm, mm
+            let r = if self.selected.contains(&Selection::Point(p.id)) {
+                4.0
+            } else {
+                3.0
+            };
             let dest = if self.selected.contains(&Selection::Point(p.id)) {
                 &mut highlighted
             } else {
                 &mut segs
             };
-            for (dx, dy) in [(-M, -M), (M, -M), (M, M), (-M, M)] {
-                dest.push([x + dx, y + dy, z]);
-                dest.push([x, y, z]);
-            }
+            Self::push_point_marker(dest, &self.sketch.plane, x, y, r);
         }
 
         for e in &self.sketch.entities {
@@ -294,6 +293,37 @@ impl ViewApp {
         }
 
         OverlayGeometry { normal: segs, highlighted }
+    }
+
+    /// Point marker: outline circle + a small filled-looking dot at the
+    /// center (nested tiny rings read as a disc at any zoom).
+    fn push_point_marker(
+        segs: &mut Vec<[f32; 3]>,
+        plane: &model::Plane,
+        u: f64,
+        v: f64,
+        radius: f64,
+    ) {
+        const N: usize = 16;
+        for i in 0..N {
+            let t0 = (i as f64) * std::f64::consts::TAU / N as f64;
+            let t1 = ((i + 1) as f64) * std::f64::consts::TAU / N as f64;
+            let w0 = plane.to_world(u + radius * t0.cos(), v + radius * t0.sin());
+            let w1 = plane.to_world(u + radius * t1.cos(), v + radius * t1.sin());
+            segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+            segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
+        }
+        // Dot: three tiny nested rings.
+        for dr in [radius * 0.34, radius * 0.22, radius * 0.1] {
+            for i in 0..N {
+                let t0 = (i as f64) * std::f64::consts::TAU / N as f64;
+                let t1 = ((i + 1) as f64) * std::f64::consts::TAU / N as f64;
+                let w0 = plane.to_world(u + dr * t0.cos(), v + dr * t0.sin());
+                let w1 = plane.to_world(u + dr * t1.cos(), v + dr * t1.sin());
+                segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+                segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
+            }
+        }
     }
 
     /// Polyline for an arc from angle(a) to angle(b) CCW around `c`.
@@ -1904,6 +1934,34 @@ mod tests {
     }
 
     #[test]
+    fn point_marker_is_circle_with_dot_not_cross() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(10.0, 10.0);
+        app.selected = vec![Selection::Point(a)];
+        let g = app.sketch_segments(None);
+        let near = |p: &[f32; 3]| (p[0] - 10.0).abs() < 6.0 && (p[1] - 10.0).abs() < 6.0;
+        let dist = |p: &[f32; 3]| ((p[0] - 10.0_f32).powi(2) + (p[1] - 10.0_f32).powi(2)).sqrt();
+        let segs: Vec<_> = g.highlighted.iter().filter(|p| near(p)).collect();
+        assert!(!segs.is_empty(), "marker drawn");
+        // No marker endpoint at the exact center (an X cross would have those).
+        assert!(
+            segs.iter().all(|p| dist(p) > 0.3),
+            "no segment endpoint at the exact center"
+        );
+        // Outline ring present: some endpoints on a > 2.5 mm radius.
+        assert!(
+            segs.iter().any(|p| dist(p) > 2.5),
+            "outline circle present"
+        );
+        // Dot present: some endpoints within 1.5 mm of center.
+        assert!(
+            segs.iter().any(|p| dist(p) < 1.5),
+            "center dot present"
+        );
+    }
+
+    #[test]
     fn sketch_click_without_tool_selects() {
         let mut app = ViewApp::default();
         app.enter_sketch();
@@ -1931,18 +1989,18 @@ mod tests {
         app.enter_sketch();
         app.sketch.add_point(10.0, 10.0);
         let segs = app.sketch_segments(None);
-        // A point marker is a small cross: 4 segments around the point.
+        // A point marker is a circle with a center dot.
         assert!(!segs.normal.is_empty(), "point marker segments missing");
         assert!(
-            segs.normal.len() >= 8,
-            "expected >= 8 positions for a cross marker, got {}",
+            segs.normal.len() >= 32,
+            "expected >= 32 positions for the circle+dot marker, got {}",
             segs.normal.len()
         );
-        // All marker geometry is near the point (within 3mm).
+        // All marker geometry is near the point (within 4mm).
         assert!(segs.normal.iter().all(|p| {
             let dx = p[0] as f64 - 10.0;
             let dy = p[1] as f64 - 10.0;
-            dx * dx + dy * dy < 9.0
+            dx * dx + dy * dy < 16.0
         }));
     }
 
@@ -2456,12 +2514,7 @@ impl eframe::App for ViewApp {
                     }
                     Selection::Point(id) => {
                         let (x, y) = self.sketch.point_pos(id);
-                        let w = self.sketch.plane.to_world(x, y);
-                        const M: f32 = 4.0;
-                        for (dx, dy) in [(-M, -M), (M, -M), (M, M), (-M, M)] {
-                            hover_segs.push([w[0] as f32 + dx, w[1] as f32 + dy, w[2] as f32]);
-                            hover_segs.push([w[0] as f32, w[1] as f32, w[2] as f32]);
-                        }
+                        Self::push_point_marker(&mut hover_segs, &self.sketch.plane, x, y, 5.0);
                     }
                 }
             }
