@@ -383,9 +383,17 @@ impl Sketch {
             self.points.retain(|p| p.id != *pid);
         }
 
-        // Constraints referencing removed points or entities die with them.
         let gone_entities: std::collections::HashSet<u32> = removed_entities.into_iter().collect();
-        let gone_points: std::collections::HashSet<u32> = dead_points.iter().copied().collect();
+        self.drop_constraints_referencing(&gone_entities, &dead_points.iter().copied().collect());
+    }
+
+    /// Drop constraints whose referenced points or entities no longer exist.
+    /// Used by removal and by any manual truncation of sketch contents.
+    pub fn drop_constraints_referencing(
+        &mut self,
+        gone_entities: &std::collections::HashSet<u32>,
+        gone_points: &std::collections::HashSet<u32>,
+    ) {
         self.constraints.retain(|c| match *c {
             SketchConstraint::Coincident { a, b } => {
                 !(gone_points.contains(&a) || gone_points.contains(&b))

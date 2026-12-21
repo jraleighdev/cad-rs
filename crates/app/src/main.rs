@@ -410,8 +410,24 @@ impl ViewApp {
             } else {
                 self.arc_base
             };
+            // Snapshot what exists now; anything removed by the truncation
+            // takes its constraints (auto-coincidents included) with it.
+            let before_points: std::collections::HashSet<u32> =
+                self.sketch.points.iter().map(|p| p.id).collect();
+            let before_entities: std::collections::HashSet<u32> =
+                self.sketch.entities.iter().map(|e| e.id()).collect();
             self.sketch.points.truncate(base.0);
             self.sketch.entities.truncate(base.1);
+            let alive_points: std::collections::HashSet<u32> =
+                self.sketch.points.iter().map(|p| p.id).collect();
+            let alive_entities: std::collections::HashSet<u32> =
+                self.sketch.entities.iter().map(|e| e.id()).collect();
+            let gone_points: std::collections::HashSet<u32> =
+                before_points.difference(&alive_points).copied().collect();
+            let gone_entities: std::collections::HashSet<u32> =
+                before_entities.difference(&alive_entities).copied().collect();
+            self.sketch
+                .drop_constraints_referencing(&gone_entities, &gone_points);
             self.re_solve();
         }
         self.tool = Tool::None;
@@ -444,7 +460,8 @@ impl ViewApp {
         match self.tool {
             Tool::None => {} // handled by the early return above
             Tool::Line => {
-                let p = self.sketch.add_point(pos.0, pos.1);
+                let p = self
+                    .add_point_snapped(pos, self.sketch_last_point.iter().copied().collect::<Vec<_>>().as_slice());
                 if let Some(a) = self.sketch_last_point {
                     self.sketch.add_line(a, p);
                     // One-shot tool: a completed line disarms back to select
@@ -459,14 +476,16 @@ impl ViewApp {
             Tool::Rectangle => {
                 if self.sketch_last_point.is_none() {
                     // First corner; preview until the opposite corner lands.
-                    self.sketch_last_point = Some(self.sketch.add_point(pos.0, pos.1));
+                    self.sketch_last_point = Some(self.add_point_snapped(pos, &[]));
                 } else {
                     let a = self.sketch_last_point.take().unwrap();
                     let (au, av) = self.sketch.point_pos(a);
                     let (bu, bv) = (pos.0, pos.1);
                     let c = self.sketch.add_point(bu, av);
                     let d = self.sketch.add_point(au, bv);
-                    let b = self.sketch.add_point(bu, bv);
+                    // Snap the far corner, but never onto this
+                    // rectangle's own fresh corners.
+                    let b = self.add_point_snapped((bu, bv), &[a, c, d]);
                     // Shared endpoints join the edges (no coincidences needed);
                     // H/V keep it rectangular under later dimension edits.
                     let ab = self.sketch.add_line(a, c);
@@ -508,13 +527,13 @@ impl ViewApp {
                 }
                 if self.polygon_start.is_none() {
                     self.polygon_base = (self.sketch.points.len(), self.sketch.entities.len());
-                    let p = self.sketch.add_point(pos.0, pos.1);
+                    let p = self.add_point_snapped(pos, &[]);
                     self.polygon_start = Some(p);
                     self.sketch_last_point = Some(p);
                     self.polygon_vertices = 1;
                 } else {
                     let a = self.sketch_last_point.take().unwrap();
-                    let b = self.sketch.add_point(pos.0, pos.1);
+                    let b = self.add_point_snapped(pos, &[a]);
                     self.sketch.add_line(a, b);
                     self.sketch_last_point = Some(b);
                     self.polygon_vertices += 1;
@@ -525,13 +544,14 @@ impl ViewApp {
                 match self.arc_stage {
                     0 => {
                         self.arc_base = (self.sketch.points.len(), self.sketch.entities.len());
-                        let p = self.sketch.add_point(pos.0, pos.1);
+                        let p = self.add_point_snapped(pos, &[]);
                         self.arc_start = Some(p);
                         self.sketch_last_point = Some(p);
                         self.arc_stage = 1;
                     }
                     1 => {
-                        let p = self.sketch.add_point(pos.0, pos.1);
+                        let start = self.arc_start.unwrap_or(0);
+                        let p = self.add_point_snapped(pos, &[start]);
                         self.sketch_last_point = Some(p);
                         self.arc_stage = 2;
                     }
@@ -584,7 +604,7 @@ impl ViewApp {
             }
             Tool::Circle => match self.sketch_last_point {
                 None => {
-                    let p = self.sketch.add_point(pos.0, pos.1);
+                    let p = self.add_point_snapped(pos, &[]);
                     self.sketch_last_point = Some(p);
                 }
                 Some(c) => {
@@ -689,6 +709,37 @@ impl ViewApp {
     }
 
     /// Click-select: same 8 mm radius as the hover preview.
+    /// Nearest existing sketch point within the hover radius (8 mm).
+    fn nearby_point(&self, pos: (f64, f64), skip: &[u32]) -> Option<u32> {
+        const SNAP: f64 = 8.0; // mm
+        self.sketch
+            .points
+            .iter()
+            .filter(|p| !skip.contains(&p.id))
+            .map(|p| {
+                let (x, y) = self.sketch.point_pos(p.id);
+                (p.id, ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt())
+            })
+            .filter(|(_, d)| *d <= SNAP)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+    }
+
+    /// Add a point at `pos`; when it lands within hover distance of an
+    /// existing point, place it there and auto-coincident the two.
+    fn add_point_snapped(&mut self, pos: (f64, f64), skip: &[u32]) -> u32 {
+        let anchor = self.nearby_point(pos, skip);
+        let p = self.sketch.add_point(pos.0, pos.1);
+        if let Some(anchor) = anchor {
+            let (x, y) = self.sketch.point_pos(anchor);
+            self.sketch.set_point_pos(p, x, y);
+            let _ = self
+                .sketch
+                .add_constraint(model::SketchConstraint::Coincident { a: p, b: anchor });
+        }
+        p
+    }
+
     /// Select at `pos`. Plain click replaces the selection (standard CAD
     /// behavior); Ctrl+click adds to it, or removes if already selected.
     fn try_select(&mut self, pos: (f64, f64), ctrl: bool) {
@@ -1959,6 +2010,101 @@ mod tests {
             segs.iter().any(|p| dist(p) < 1.5),
             "center dot present"
         );
+    }
+
+    #[test]
+    fn auto_coincident_when_drawing_near_existing_point() {
+        // Every shape tool: an endpoint clicked within hover distance of an
+        // existing point gets a Coincident constraint to it.
+        let mk = |app: &mut ViewApp| {
+            let anchor = app.sketch.add_point(50.0, 0.0);
+            (anchor,)
+        };
+
+        // Line.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let (_,) = mk(&mut app);
+        app.tool = Tool::Line;
+        app.click((0.0, 0.0), false);
+        app.click((52.0, 1.0), false); // within 8 mm of the anchor
+        app.tool = Tool::None;
+        let coinc = app
+            .sketch
+            .constraints
+            .iter()
+            .filter(|c| matches!(c, model::SketchConstraint::Coincident { .. }))
+            .count();
+        assert_eq!(coinc, 1, "line end auto-coincident");
+        assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
+        let model::SketchEntity::Line { p2, .. } = app.sketch.entities[0] else { unreachable!() };
+        let (x, y) = app.sketch.point_pos(p2);
+        assert!((x - 50.0).abs() < 1e-6 && y.abs() < 1e-6, "merged onto anchor: ({x},{y})");
+
+        // Polygon vertex.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        mk(&mut app);
+        app.tool = Tool::Polygon;
+        app.click((0.0, 0.0), false);
+        app.click((52.0, 1.0), false); // near anchor
+        app.click((30.0, 30.0), false);
+        app.click((0.0, 0.0), false); // close the polygon
+        let coinc = app
+            .sketch
+            .constraints
+            .iter()
+            .filter(|c| matches!(c, model::SketchConstraint::Coincident { .. }))
+            .count();
+        assert_eq!(coinc, 1, "polygon vertex auto-coincident");
+
+        // Arc endpoints.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        mk(&mut app);
+        app.tool = Tool::Arc;
+        app.click((52.0, 1.0), false); // start near anchor
+        app.click((-40.0, 0.0), false); // end
+        app.click((0.0, 40.0), false); // on-arc
+        let coinc = app
+            .sketch
+            .constraints
+            .iter()
+            .filter(|c| matches!(c, model::SketchConstraint::Coincident { .. }))
+            .count();
+        assert_eq!(coinc, 1, "arc endpoint auto-coincident");
+        assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
+
+        // Rectangle corner.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        mk(&mut app);
+        app.tool = Tool::Rectangle;
+        app.click((10.0, 10.0), false);
+        app.click((52.0, 3.0), false); // far corner near anchor
+        let coinc = app
+            .sketch
+            .constraints
+            .iter()
+            .filter(|c| matches!(c, model::SketchConstraint::Coincident { .. }))
+            .count();
+        assert_eq!(coinc, 1, "rectangle corner auto-coincident");
+
+        // Circle center.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        mk(&mut app);
+        app.tool = Tool::Circle;
+        app.click((52.0, 1.0), false); // center near anchor
+        app.click((72.0, 1.0), false); // radius
+        let coinc = app
+            .sketch
+            .constraints
+            .iter()
+            .filter(|c| matches!(c, model::SketchConstraint::Coincident { .. }))
+            .count();
+        assert_eq!(coinc, 1, "circle center auto-coincident");
+        assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
     }
 
     #[test]
