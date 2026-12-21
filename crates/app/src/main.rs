@@ -1375,8 +1375,6 @@ struct OverlayGeometry {
 /// The three origin planes as render geometry: (fill triangles, edge
 /// segments). Each plane is a 100 mm square (half-size 50) centered at the
 /// origin, corners CCW in plane UV.
-// Wired into the renderer in the plane-pipelines commit; test-covered now.
-#[allow(dead_code)]
 fn plane_geometry() -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
     const H: f64 = 50.0;
     let corners = [(-H, -H), (H, -H), (H, H), (-H, H)];
