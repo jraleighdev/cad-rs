@@ -1103,6 +1103,9 @@ impl ViewApp {
                     }
                 }
             });
+            ui.menu_button("View", |ui| {
+                ui.checkbox(&mut self.show_planes, "Show planes");
+            });
         });
     }
 
@@ -1504,6 +1507,67 @@ mod tests {
             model::SketchEntity::Line { id, .. } => *id,
             _ => unreachable!("line_id on non-line"),
         }
+    }
+
+    #[test]
+    fn show_planes_defaults_on() {
+        let app = ViewApp::default();
+        assert!(app.show_planes);
+    }
+
+    // Real menu interaction through the headless eframe harness: the View
+    // menu's Show planes checkbox flips the flag both ways, and sketch
+    // drawing keeps working after toggling. Menu items exist in the
+    // accesskit tree only while the menu is open. E2E=1 (GPU).
+    #[test]
+    fn view_menu_toggles_show_planes_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        assert!(harness.state().show_planes, "starts on");
+
+        harness.get_by_label("View").click();
+        harness.run();
+        harness.get_by_label("Show planes").click();
+        harness.run();
+        assert!(!harness.state().show_planes, "toggled off");
+
+        harness.get_by_label("View").click();
+        harness.run();
+        harness.get_by_label("Show planes").click();
+        harness.run();
+        assert!(harness.state().show_planes, "toggled back on");
+
+        // Toggling must not disturb sketch editing: a line still gets drawn.
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Line").click();
+        harness.run();
+        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(400.0, 300.0));
+        harness.run();
+        assert_eq!(
+            harness.state().sketch.entities.len(),
+            1,
+            "line still drawable after toggling planes"
+        );
     }
 
     #[test]
