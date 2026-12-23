@@ -105,7 +105,9 @@ impl Default for ViewApp {
             mode: Mode::default(),
             tool: Tool::default(),
             sketch: model::Sketch::default(),
-            sketch_dirty: false,
+            // First-frame overlay upload: the sketch_dirty gate in ui()
+            // must pass at startup so the origin marker draws immediately.
+            sketch_dirty: true,
             sketch_last_point: None,
             show_planes: true,
             planes_uploaded: false,
@@ -423,7 +425,8 @@ impl ViewApp {
     }
 
     /// Polyline for an arc from angle(a) to angle(b) CCW around `c`.
-    fn push_plane_arc(        segs: &mut Vec<[f32; 3]>,
+    fn push_plane_arc(
+        segs: &mut Vec<[f32; 3]>,
         plane: &model::Plane,
         c: (f64, f64),
         a: (f64, f64),
@@ -901,7 +904,7 @@ impl ViewApp {
             }
             let (x, y) = self.sketch.point_pos(p.id);
             let d = ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt();
-            if d <= SNAP && best.map_or(true, |(bd, _)| d < bd) {
+            if d <= SNAP && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, p.id));
             }
         }
@@ -910,7 +913,7 @@ impl ViewApp {
         if !skip.contains(&origin) {
             let (x, y) = self.sketch.point_pos(origin);
             let d = ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt();
-            if d <= SNAP && best.map_or(true, |(bd, _)| d < bd) {
+            if d <= SNAP && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, origin));
             }
         }
@@ -2014,8 +2017,9 @@ mod tests {
     fn origin_marker_present_on_empty_sketch() {
         let app = ViewApp::default();
         let g = app.sketch_segments(None);
-        // Square corners sit at radius*sqrt(2) (3.5*1.414 ≈ 4.95) from the
-        // world origin; no drawn point exists to confuse the match.
+        // Diamond vertices sit at the marker radius (3.5) from the world
+        // origin — inside the 6.0 match radius; no drawn point exists to
+        // confuse the match.
         let near_origin = |p: &[f32; 3]| {
             (p[0].powi(2) + p[1].powi(2) + p[2].powi(2)).sqrt() < 6.0
         };
@@ -2033,6 +2037,14 @@ mod tests {
         };
         assert!(g.highlighted.iter().any(near_origin), "selected origin marker in highlighted channel");
         assert!(!g.normal.iter().any(near_origin), "not also in the normal channel");
+    }
+
+    #[test]
+    fn sketch_dirty_on_startup_uploads_origin_overlay() {
+        // The overlay upload is gated on sketch_dirty; if it starts false a
+        // fresh launch draws nothing until the first user action — the
+        // origin marker must be there from the first frame.
+        assert!(ViewApp::default().sketch_dirty, "first-frame overlay upload");
     }
 
     #[test]
