@@ -1,6 +1,6 @@
 # cad-rs
 
-A parametric 3D CAD application written in Rust, built from scratch.
+A parametric 3D CAD application written in Rust.
 
 This is a **learning project**: I wanted to understand how real CAD software works by
 building one. Geometry comes from OCCT (the Open CASCADE kernel behind FreeCAD and many
