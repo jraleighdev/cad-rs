@@ -400,7 +400,7 @@ impl ViewApp {
     ) {
         const N: usize = 16;
         // Square outline.
-        let mut corner = |i: f64| {
+        let corner = |i: f64| {
             let t = i * std::f64::consts::FRAC_PI_2;
             plane.to_world(u + radius * t.cos(), v + radius * t.sin())
         };
@@ -894,17 +894,27 @@ impl ViewApp {
     /// Nearest existing sketch point within the hover radius (8 mm).
     fn nearby_point(&self, pos: (f64, f64), skip: &[u32]) -> Option<u32> {
         const SNAP: f64 = 8.0; // mm
-        self.sketch
-            .points
-            .iter()
-            .filter(|p| !skip.contains(&p.id))
-            .map(|p| {
-                let (x, y) = self.sketch.point_pos(p.id);
-                (p.id, ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt())
-            })
-            .filter(|(_, d)| *d <= SNAP)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| id)
+        let mut best: Option<(f64, u32)> = None;
+        for p in &self.sketch.points {
+            if skip.contains(&p.id) {
+                continue;
+            }
+            let (x, y) = self.sketch.point_pos(p.id);
+            let d = ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt();
+            if d <= SNAP && best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, p.id));
+            }
+        }
+        // The origin joins the snap candidates like any drawn point.
+        let origin = self.sketch.origin_point();
+        if !skip.contains(&origin) {
+            let (x, y) = self.sketch.point_pos(origin);
+            let d = ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt();
+            if d <= SNAP && best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, origin));
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     /// Add a point at `pos`; when it lands within hover distance of an
@@ -960,6 +970,14 @@ impl ViewApp {
                 Selection::Point(p.id),
             );
         }
+        // The origin is a hover candidate like any point.
+        {
+            let (x, y) = self.sketch.point_pos(self.sketch.origin_point());
+            consider(
+                ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt(),
+                Selection::Point(self.sketch.origin_point()),
+            );
+        }
         for e in &self.sketch.entities {
             let d = match *e {
                 model::SketchEntity::Line { p1, p2, .. } => {
@@ -998,6 +1016,11 @@ impl ViewApp {
             if inside(p.id) && !self.selected.contains(&Selection::Point(p.id)) {
                 self.selected.push(Selection::Point(p.id));
             }
+        }
+        // The origin is selectable by box too.
+        let origin = self.sketch.origin_point();
+        if inside(origin) && !self.selected.contains(&Selection::Point(origin)) {
+            self.selected.push(Selection::Point(origin));
         }
         for e in &self.sketch.entities {
             let hit = match *e {
@@ -2012,6 +2035,56 @@ mod tests {
         assert!(!g.normal.iter().any(near_origin), "not also in the normal channel");
     }
 
+    #[test]
+    fn hover_hits_origin() {
+        let app = ViewApp::default();
+        let origin = app.sketch.origin_point();
+        assert_eq!(app.hover_target((0.5, 0.5)), Some(Selection::Point(origin)));
+    }
+
+    #[test]
+    fn press_near_origin_never_starts_dragging_it() {
+        let mut app = ViewApp::default();
+        app.pointer_press((0.5, 0.5));
+        assert!(app.dragging.is_none(), "the origin is fixed; dragging it must not move the world origin");
+    }
+
+    #[test]
+    fn snap_draw_to_origin() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let p = app.add_point_snapped((1.0, 1.0), &[]);
+        assert!(
+            app.sketch.constraints.iter().any(|c| matches!(
+                c, model::SketchConstraint::Coincident { a, b }
+                if (*a == p && *b == app.sketch.origin_point()) || (*b == p && *a == app.sketch.origin_point())
+            )),
+            "drawing within snap distance of the origin pins to it"
+        );
+    }
+
+    #[test]
+    fn box_select_includes_origin() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.sketch.add_point(50.0, 50.0);
+        app.box_select((-5.0, -5.0), (5.0, 5.0));
+        assert!(app.selected.contains(&Selection::Point(app.sketch.origin_point())));
+    }
+
+    #[test]
+    fn deleting_selected_origin_leaves_sketch_solvable() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(10.0, 10.0);
+        let _ = app.sketch.add_line(app.sketch.origin_point(), a);
+        app.selected = vec![Selection::Point(a)];
+        app.delete_selected();
+        app.re_solve();
+        assert!(!matches!(app.last_status, Some(model::SolveStatus::Inconsistent)), "sketch still solves");
+        assert_eq!(app.sketch.points.len(), 0, "the drawn point went with its line");
+    }
+
     fn entity_line_id(e: &model::SketchEntity) -> u32 {
         match e {
             model::SketchEntity::Line { id, .. } => *id,
@@ -2712,7 +2785,7 @@ mod tests {
         app.enter_sketch();
         let (_,) = mk(&mut app);
         app.tool = Tool::Line;
-        app.click((0.0, 0.0), false);
+        app.click((20.0, 0.0), false); // off the origin: origin snap is snap_draw_to_origin's test
         app.click((52.0, 1.0), false); // within 8 mm of the anchor
         app.tool = Tool::None;
         let coinc = app
@@ -2740,10 +2813,10 @@ mod tests {
         app.enter_sketch();
         mk(&mut app);
         app.tool = Tool::Polygon;
-        app.click((0.0, 0.0), false);
+        app.click((20.0, 0.0), false); // off the origin
         app.click((52.0, 1.0), false); // near anchor
         app.click((30.0, 30.0), false);
-        app.click((0.0, 0.0), false); // close the polygon
+        app.click((20.0, 0.0), false); // close the polygon
         let coinc = app
             .sketch
             .constraints
