@@ -3,6 +3,7 @@ mod viewport;
 
 use camera::{Camera, ray_plane_uv};
 use eframe::egui;
+use std::path::PathBuf;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -85,6 +86,12 @@ struct ViewApp {
     polygon_vertices: usize,
     polygon_base: (usize, usize),
     last_status: Option<model::SolveStatus>,
+    /// Display name saved into the part file (defaults "Untitled").
+    part_name: String,
+    /// Where the part was last saved/loaded from; Save goes here directly.
+    file_path: Option<PathBuf>,
+    /// Unsaved changes exist (set by re_solve and select_plane).
+    part_dirty: bool,
 }
 
 impl Default for ViewApp {
@@ -117,6 +124,9 @@ impl Default for ViewApp {
             polygon_vertices: 0,
             polygon_base: (0, 0),
             last_status: None,
+            part_name: "Untitled".to_string(),
+            file_path: None,
+            part_dirty: false,
         }
     }
 }
@@ -140,6 +150,7 @@ impl ViewApp {
         self.hover = None;
         self.last_status = None;
         self.sketch_dirty = true;
+        self.part_dirty = true;
         self.snap_camera_to_plane();
     }
 
@@ -669,6 +680,86 @@ impl ViewApp {
     fn re_solve(&mut self) {
         self.last_status = Some(self.sketch.solve());
         self.sketch_dirty = true;
+        self.part_dirty = true;
+    }
+
+    /// Blank part: fresh sketch, no file path, back to "Untitled".
+    fn new_part(&mut self) {
+        self.sketch = model::Sketch::new();
+        self.tool = Tool::None;
+        self.sketch_last_point = None;
+        self.selected.clear();
+        self.hover = None;
+        self.box_select = None;
+        self.dragging = None;
+        self.last_status = None;
+        self.file_path = None;
+        self.part_name = "Untitled".to_string();
+        self.re_solve();
+        // A just-created empty part is not an unsaved change.
+        self.part_dirty = false;
+    }
+
+    /// Save the current sketch as a part document at `path`.
+    fn save_to_path(&mut self, path: PathBuf) {
+        match model::Part::from_sketch(&self.part_name, &self.sketch).save(&path) {
+            Ok(()) => {
+                self.file_path = Some(path);
+                self.part_dirty = false;
+            }
+            Err(e) => eprintln!("Save failed: {e}"),
+        }
+    }
+
+    /// Load a part document from `path` and replace the current sketch.
+    fn open_from_path(&mut self, path: PathBuf) {
+        match model::Part::load(&path) {
+            Ok(part) => {
+                self.part_name = part.name.clone();
+                self.sketch = part.into_first_sketch().unwrap_or_default();
+                self.tool = Tool::None;
+                self.sketch_last_point = None;
+                self.selected.clear();
+                self.hover = None;
+                self.last_status = None;
+                self.file_path = Some(path);
+                self.re_solve();
+                // A just-loaded file holds no unsaved changes.
+                self.part_dirty = false;
+            }
+            Err(e) => eprintln!("Open failed: {e}"),
+        }
+    }
+
+    /// Save As dialog: cadrs filter, part name as the default file name.
+    fn save_as_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&format!("{}.cadrs", self.part_name))
+            .add_filter("cad-rs part", &["cadrs"])
+            .save_file()
+        else {
+            return;
+        };
+        self.save_to_path(path);
+    }
+
+    /// Open dialog: cadrs filter only.
+    fn open_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("cad-rs part", &["cadrs"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_from_path(path);
+    }
+
+    /// File > Save: to the known path, or via the Save As dialog.
+    fn save_action(&mut self) {
+        match self.file_path.clone() {
+            Some(path) => self.save_to_path(path),
+            None => self.save_as_dialog(),
+        }
     }
 
     /// Delete the selected entity and everything only it supported.
@@ -1081,6 +1172,19 @@ impl ViewApp {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.menu_button("File", |ui| {
+                if ui.button("New").clicked() {
+                    self.new_part();
+                }
+                if ui.button("Open…").clicked() {
+                    self.open_dialog();
+                }
+                if ui.button("Save").clicked() {
+                    self.save_action();
+                }
+                if ui.button("Save As…").clicked() {
+                    self.save_as_dialog();
+                }
+                ui.separator();
                 if ui.button("Export STL…").clicked() {
                     self.export_stl_dialog();
                 }
@@ -1778,6 +1882,39 @@ impl eframe::App for ViewApp {
 mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn save_then_open_roundtrips_through_app_state() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        app.re_solve();
+        app.part_name = "bracket".to_string();
+        let path = std::env::temp_dir().join(format!("cadrs-app-{}.cadrs", std::process::id()));
+        app.save_to_path(path.clone());
+        assert_eq!(app.file_path, Some(path.clone()));
+        assert!(!app.part_dirty);
+
+        app.new_part();
+        assert_eq!(app.sketch.points.len(), 0);
+        assert_eq!(app.file_path, None);
+
+        app.open_from_path(path.clone());
+        assert_eq!(app.sketch.points.len(), 2, "loaded part restores the sketch");
+        assert_eq!(app.part_name, "bracket");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edits_mark_part_dirty() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        assert!(!app.part_dirty);
+        app.re_solve();
+        assert!(app.part_dirty);
+    }
 
     fn entity_line_id(e: &model::SketchEntity) -> u32 {
         match e {
