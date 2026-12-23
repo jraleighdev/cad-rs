@@ -734,7 +734,7 @@ impl ViewApp {
     /// Save As dialog: cadrs filter, part name as the default file name.
     fn save_as_dialog(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&format!("{}.cadrs", self.part_name))
+            .set_file_name(format!("{}.cadrs", self.part_name))
             .add_filter("cad-rs part", &["cadrs"])
             .save_file()
         else {
@@ -1914,6 +1914,22 @@ mod tests {
         assert!(!app.part_dirty);
         app.re_solve();
         assert!(app.part_dirty);
+    }
+
+    // Real File menu through the headless harness: the four part actions
+    // exist in the popup (no dialogs opened — nothing is clicked but the
+    // menu). E2E=1 (GPU).
+    #[test]
+    fn file_menu_offers_part_actions_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("File").click();
+        harness.run();
+        for label in ["New", "Open…", "Save", "Save As…"] {
+            let _ = harness.get_by_label(label);
+        }
     }
 
     fn entity_line_id(e: &model::SketchEntity) -> u32 {
