@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 pub use solver::SolveStatus;
 
 // Reserved ids for the fixed workplane group (group 1).
@@ -13,14 +15,14 @@ const SKETCH_POINT_BASE: u32 = 110;
 const SKETCH_ENTITY_BASE: u32 = 200;
 const SKETCH_PARAM_BASE: u32 = 10;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Point2 {
     pub id: u32,
     pub u_param: u32,
     pub v_param: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum SketchEntity {
     Line { id: u32, p1: u32, p2: u32 },
     Circle { id: u32, center: u32, radius_param: u32, dist_entity: u32 },
@@ -68,7 +70,7 @@ fn shared_point_of(a: u32, b: u32, entities: &[SketchEntity]) -> Option<u32> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum SketchConstraint {
     Coincident { a: u32, b: u32 },
     Distance { a: u32, b: u32, value: f64 },
@@ -91,7 +93,7 @@ pub enum SketchError {
 
 /// The three origin planes a sketch can live on. `u`/`v` are the sketch's
 /// in-plane coordinates; `normal` is the plane's world-space normal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Plane {
     XY,
     YZ,
@@ -605,5 +607,64 @@ impl Sketch {
             .filter(|i| *i < self.constraints.len())
             .collect();
         status
+    }
+}
+
+/// The serializable mirror of a [`Sketch`]: everything that lives on disk.
+/// `failed_constraints` and `dragged` are runtime-only and never serialized.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SketchData {
+    pub plane: Plane,
+    pub points: Vec<Point2>,
+    pub entities: Vec<SketchEntity>,
+    pub constraints: Vec<SketchConstraint>,
+    pub params: BTreeMap<u32, f64>,
+}
+
+impl From<&Sketch> for SketchData {
+    fn from(sk: &Sketch) -> Self {
+        SketchData {
+            plane: sk.plane,
+            points: sk.points.clone(),
+            entities: sk.entities.clone(),
+            constraints: sk.constraints.clone(),
+            params: sk.params.clone(),
+        }
+    }
+}
+
+/// Counter for one id series: one above the max loaded id, or the series
+/// base when nothing was loaded.
+fn next_id_after(loaded: impl Iterator<Item = u32>, base: u32) -> u32 {
+    loaded.max().map_or(base, |m| m + 1)
+}
+
+impl From<SketchData> for Sketch {
+    fn from(data: SketchData) -> Self {
+        let next_point = next_id_after(data.points.iter().map(|p| p.id), SKETCH_POINT_BASE);
+        let next_entity = next_id_after(data.entities.iter().map(|e| e.id()), SKETCH_ENTITY_BASE);
+        let next_param = next_id_after(data.params.keys().copied(), SKETCH_PARAM_BASE);
+        let mut sk = Sketch::on_plane(data.plane);
+        sk.points = data.points;
+        sk.entities = data.entities;
+        sk.constraints = data.constraints;
+        sk.params = data.params;
+        sk.next_point = next_point;
+        sk.next_entity = next_entity;
+        sk.next_param = next_param;
+        sk
+    }
+}
+
+impl Serialize for Sketch {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SketchData::from(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Sketch {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let data = SketchData::deserialize(deserializer)?;
+        Ok(Sketch::from(data))
     }
 }
