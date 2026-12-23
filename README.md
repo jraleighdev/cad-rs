@@ -6,7 +6,7 @@ This is a **learning project**: I wanted to understand how real CAD software wor
 building one. Geometry comes from OCCT (the Open CASCADE kernel behind FreeCAD and many
 commercial tools), sketch solving comes from SolveSpace's constraint solver, and the
 whole application layer — sketch model, constraints, rendering, UI — is built on top of
-them. The code is written by an AI agent (Claude, via [OpenCode](https://opencode.ai))
+them. The code is written by an AI agent (via [OpenCode](https://opencode.ai))
 working with me: I review, steer, and approve every change; the agent implements. If
 you've ever wondered what "AI pair programming" looks like on a long-running project,
 this repo is that.
