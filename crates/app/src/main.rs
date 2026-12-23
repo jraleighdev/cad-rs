@@ -203,6 +203,16 @@ impl ViewApp {
             Self::push_point_marker(dest, &self.sketch.plane, x, y, r);
         }
 
+        // The workplane origin: a distinct square+dot reference the user
+        // can ground geometry to. Draws in both modes (the overlay does).
+        {
+            let origin = self.sketch.origin_point();
+            let selected = self.selected.contains(&Selection::Point(origin));
+            let (x, y) = self.sketch.point_pos(origin);
+            let dest = if selected { &mut highlighted } else { &mut segs };
+            Self::push_origin_marker(dest, &self.sketch.plane, x, y, if selected { 5.0 } else { 3.5 });
+        }
+
         for e in &self.sketch.entities {
             let is_selected = self.selected.iter().any(|sel| match sel {
                 Selection::Line(id) | Selection::Circle(id) | Selection::Arc(id) => *id == e.id(),
@@ -379,9 +389,41 @@ impl ViewApp {
         }
     }
 
-    /// Polyline for an arc from angle(a) to angle(b) CCW around `c`.
-    fn push_plane_arc(
+    /// Origin reference marker: square outline + center dot — reads distinct
+    /// from drawn points' circle-with-dot at the same size class.
+    fn push_origin_marker(
         segs: &mut Vec<[f32; 3]>,
+        plane: &model::Plane,
+        u: f64,
+        v: f64,
+        radius: f64,
+    ) {
+        const N: usize = 16;
+        // Square outline.
+        let mut corner = |i: f64| {
+            let t = i * std::f64::consts::FRAC_PI_2;
+            plane.to_world(u + radius * t.cos(), v + radius * t.sin())
+        };
+        for i in 0..4 {
+            let w0 = corner(i as f64);
+            let w1 = corner((i + 1) as f64);
+            segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+            segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
+        }
+        // Center dot ring.
+        let dr = radius * 0.34;
+        for i in 0..N {
+            let t0 = (i as f64) * std::f64::consts::TAU / N as f64;
+            let t1 = ((i + 1) as f64) * std::f64::consts::TAU / N as f64;
+            let w0 = plane.to_world(u + dr * t0.cos(), v + dr * t0.sin());
+            let w1 = plane.to_world(u + dr * t1.cos(), v + dr * t1.sin());
+            segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+            segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
+        }
+    }
+
+    /// Polyline for an arc from angle(a) to angle(b) CCW around `c`.
+    fn push_plane_arc(        segs: &mut Vec<[f32; 3]>,
         plane: &model::Plane,
         c: (f64, f64),
         a: (f64, f64),
@@ -1945,6 +1987,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn origin_marker_present_on_empty_sketch() {
+        let app = ViewApp::default();
+        let g = app.sketch_segments(None);
+        // Square corners sit at radius*sqrt(2) (3.5*1.414 ≈ 4.95) from the
+        // world origin; no drawn point exists to confuse the match.
+        let near_origin = |p: &[f32; 3]| {
+            (p[0].powi(2) + p[1].powi(2) + p[2].powi(2)).sqrt() < 6.0
+        };
+        assert!(g.normal.iter().any(near_origin), "origin marker renders at world center with no points");
+    }
+
+    #[test]
+    fn selected_origin_highlights() {
+        let mut app = ViewApp::default();
+        let origin = app.sketch.origin_point();
+        app.selected.push(Selection::Point(origin));
+        let g = app.sketch_segments(None);
+        let near_origin = |p: &[f32; 3]| {
+            (p[0].powi(2) + p[1].powi(2) + p[2].powi(2)).sqrt() < 6.0
+        };
+        assert!(g.highlighted.iter().any(near_origin), "selected origin marker in highlighted channel");
+        assert!(!g.normal.iter().any(near_origin), "not also in the normal channel");
+    }
+
     fn entity_line_id(e: &model::SketchEntity) -> u32 {
         match e {
             model::SketchEntity::Line { id, .. } => *id,
@@ -2776,12 +2843,18 @@ mod tests {
             "expected >= 32 positions for the circle+dot marker, got {}",
             segs.normal.len()
         );
-        // All marker geometry is near the point (within 4mm).
-        assert!(segs.normal.iter().all(|p| {
+        // All of the point's own marker geometry is near the point (within
+        // 4mm); the origin marker also lives in this channel by design.
+        assert!(segs.normal.iter().any(|p| {
             let dx = p[0] as f64 - 10.0;
             let dy = p[1] as f64 - 10.0;
             dx * dx + dy * dy < 16.0
         }));
+        assert!(segs.normal.iter().filter(|p| {
+            let dx = p[0] as f64 - 10.0;
+            let dy = p[1] as f64 - 10.0;
+            dx * dx + dy * dy < 16.0
+        }).count() >= 32);
     }
 
     #[test]
