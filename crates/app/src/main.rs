@@ -822,6 +822,7 @@ impl ViewApp {
                 .unwrap_or((0, 0));
             self.last_status = Some(self.sketch.solve_dragged(&[up.0, up.1]));
             self.sketch_dirty = true;
+            self.part_dirty = true;
         } else if self.box_select.is_some() {
             self.drag_moved = true;
             if let Some((start, _)) = self.box_select {
@@ -1914,6 +1915,18 @@ mod tests {
         assert!(!app.part_dirty);
         app.re_solve();
         assert!(app.part_dirty);
+    }
+
+    #[test]
+    fn dragging_a_point_marks_part_dirty() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(10.0, 10.0);
+        app.re_solve();
+        app.part_dirty = false;
+        app.dragging = Some(a);
+        app.pointer_move((15.0, 10.0));
+        assert!(app.part_dirty, "a drag that moves solved geometry is an unsaved change");
     }
 
     // Real File menu through the headless harness: the four part actions

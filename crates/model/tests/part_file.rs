@@ -81,3 +81,19 @@ fn saved_file_starts_with_version_field() {
     assert!(text.contains("\"cadrs_version\": 1"), "first field pinned for diffs:\n{text}");
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn load_preserves_workplane_params_when_file_lacks_them() {
+    // A hand-edited file may trim the params map; the workplane group
+    // (params 1-7) must survive or the solver aborts on missing handles.
+    let path = temp_file("no-params");
+    std::fs::write(
+        &path,
+        r#"{ "cadrs_version": 1, "name": "x", "features": [ { "name": "Feature 1", "sketches": [ { "plane": "XY", "points": [], "entities": [], "constraints": [], "params": {} } ] } ] }"#,
+    )
+    .unwrap();
+    let part = Part::load(&path).unwrap();
+    let sk = part.into_first_sketch().unwrap();
+    assert!(sk.params.contains_key(&1), "workplane params must survive a hand-trimmed file");
+    let _ = std::fs::remove_file(&path);
+}

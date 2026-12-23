@@ -648,7 +648,10 @@ impl From<SketchData> for Sketch {
         sk.points = data.points;
         sk.entities = data.entities;
         sk.constraints = data.constraints;
-        sk.params = data.params;
+        // Merge, don't overwrite: the freshly built sketch already holds
+        // the workplane group (params 1-7), which a hand-trimmed file may
+        // lack — solving without them aborts inside the C solver.
+        sk.params.extend(data.params);
         sk.next_point = next_point;
         sk.next_entity = next_entity;
         sk.next_param = next_param;
