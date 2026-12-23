@@ -1495,6 +1495,285 @@ fn toolbar_tools(mode: Mode) -> Vec<&'static str> {
     }
 }
 
+impl eframe::App for ViewApp {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_rgb(24, 24, 28));
+        // All egui chrome comes first: the UI must work (and be testable)
+        // even when the wgpu render state is unavailable.
+        self.top_bars(ui);
+        self.properties_panel(ui);
+        self.feature_tree_panel(ui);
+
+        // Viewport click surface: takes the space BELOW the toolbar only, so
+        // it never overlaps the toolbar, menu or windows — no arbitration
+        // games, buttons always work, viewport always clickable.
+        let rect = ui.available_rect_before_wrap();
+        let viewport = ui.allocate_rect(rect, egui::Sense::click());
+        self.viewport_rect = Some(rect);
+
+        // Camera input: orbit/pan/zoom in 3D mode; pan/zoom in sketch mode.
+        let mut orbit = (0.0, 0.0);
+        let mut pan = (0.0, 0.0);
+        let mut zoom = 1.0f32;
+        let mut cancelled = false;
+        let mut delete_requested = false;
+        let mut cursor_plane: Option<(f64, f64)> = None;
+        let mut press_started = false;
+        let mut released = false;
+        let mut down = false;
+        let mut release_screen: Option<egui::Pos2> = None;
+        let mut hover_screen: Option<egui::Pos2> = None;
+        let mut ctrl_down = false;
+        ui.ctx().input(|i| {
+            let p = &i.pointer;
+            ctrl_down = i.modifiers.ctrl;
+            down = p.primary_down();
+            press_started = down && !self.was_primary_down;
+            released = !down && self.was_primary_down;
+            hover_screen = p.hover_pos();
+            if released {
+                release_screen = p.hover_pos();
+            }
+            // Orbit only when the drag started inside the viewport: a drag
+            // that began on a panel (resize handle, tree row) is that
+            // panel's gesture, not a camera rotation.
+            if self.mode == Mode::Orbit && p.primary_down() && self.viewport_drag {
+                let d = p.delta();
+                orbit = (d.x * 0.01, d.y * 0.01);
+            }
+            // Pan with middle/right-drag works in both modes.
+            if (p.middle_down() || p.secondary_down()) && self.viewport_drag {
+                let d = p.delta();
+                pan = (d.x, d.y);
+            } else {
+                // Esc or right-click cancels the active tool / chain;
+                // Delete removes the selected entity. Right-click only
+                // cancels when it happens inside the viewport — a click on
+                // a panel is that panel's business.
+                if i.key_pressed(egui::Key::Escape)
+                    || (p.secondary_clicked()
+                        && hover_screen
+                            .is_some_and(|h| self.viewport_rect.is_some_and(|r| r.contains(h))))
+                {
+                    cancelled = true;
+                }
+                if !self.selected.is_empty() && i.key_pressed(egui::Key::Delete) {
+                    delete_requested = true;
+                }
+            }
+            zoom = (1.0f32 - i.smooth_scroll_delta().y * 0.0015).max(1e-3);
+        });
+        self.camera.orbit(orbit.0, orbit.1);
+        self.camera.pan(pan.0 * 0.002, pan.1 * 0.002);
+        self.camera.zoom(zoom);
+        self.was_primary_down = down;
+        if press_started {
+            self.viewport_drag = hover_screen.is_some_and(|h| rect.contains(h));
+        }
+        if released {
+            self.viewport_drag = false;
+        }
+
+        if cancelled {
+            self.cancel_tool();
+            self.sketch_dirty = true;
+        }
+        if delete_requested {
+            self.delete_selected();
+        }
+
+        // Current cursor position on the sketch plane, for rubber-band
+        // previews and point dragging (needs the camera AFTER pan/zoom above).
+        if self.mode == Mode::Sketch
+            && let Some(hover) = ui.ctx().input(|i| i.pointer.hover_pos())
+            && rect.contains(hover)
+        {
+            let ndc = glam::Vec2::new(
+                2.0 * (hover.x - rect.left()) / rect.width() - 1.0,
+                1.0 - 2.0 * (hover.y - rect.top()) / rect.height(),
+            );
+            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
+            cursor_plane = ray_plane_uv(origin, dir, self.sketch.plane);
+        }
+
+        // Hover preview + rubber-band box outline, uploaded per frame while
+        // they are live (cheap buffers).
+        if self.mode == Mode::Sketch {
+            self.hover = cursor_plane.and_then(|p| self.hover_target(p));
+            let mut hover_segs = Vec::new();
+            if let Some((start, end)) = self.box_select {
+                let w0 = self.sketch.plane.to_world(start.0, start.1);
+                let w1 = self.sketch.plane.to_world(start.0, end.1);
+                let w2 = self.sketch.plane.to_world(end.0, end.1);
+                let w3 = self.sketch.plane.to_world(end.0, start.1);
+                for (a, b) in [(w0, w1), (w1, w2), (w2, w3), (w3, w0)] {
+                    hover_segs.push([a[0] as f32, a[1] as f32, a[2] as f32]);
+                    hover_segs.push([b[0] as f32, b[1] as f32, b[2] as f32]);
+                }
+            }
+            if let Some(h) = self.hover {
+                match h {
+                    Selection::Line(id) => {
+                        if let Some((p1, p2)) = self.sketch.entities.iter().find_map(|e| match *e {
+                            model::SketchEntity::Line { id: i, p1, p2 } if i == id => {
+                                Some((p1, p2))
+                            }
+                            _ => None,
+                        }) {
+                            let (au, av) = self.sketch.point_pos(p1);
+                            let (bu, bv) = self.sketch.point_pos(p2);
+                            let wa = self.sketch.plane.to_world(au, av);
+                            let wb = self.sketch.plane.to_world(bu, bv);
+                            hover_segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                            hover_segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                        }
+                    }
+                    Selection::Arc(id) => {
+                        if let Some(e) = self
+                            .sketch
+                            .entities
+                            .iter()
+                            .find(
+                                |e| matches!(e, model::SketchEntity::Arc { id: i, .. } if *i == id),
+                            )
+                            .copied()
+                        {
+                            let model::SketchEntity::Arc { id, .. } = e else {
+                                unreachable!()
+                            };
+                            let (c, a, b) = self.sketch.arc_points(id);
+                            Self::push_plane_arc(&mut hover_segs, &self.sketch.plane, c, a, b);
+                        }
+                    }
+                    Selection::Circle(id) => {
+                        if let Some(((cu, cv), r)) =
+                            self.sketch.entities.iter().find_map(|e| match *e {
+                                model::SketchEntity::Circle {
+                                    id: i,
+                                    center,
+                                    radius_param,
+                                    ..
+                                } if i == id => Some((
+                                    self.sketch.point_pos(center),
+                                    self.sketch.params[&radius_param],
+                                )),
+                                _ => None,
+                            })
+                        {
+                            let n = 32;
+                            for i in 0..n {
+                                let a0 = (i as f64) * std::f64::consts::TAU / n as f64;
+                                let a1 = ((i + 1) as f64) * std::f64::consts::TAU / n as f64;
+                                let w0 = self
+                                    .sketch
+                                    .plane
+                                    .to_world(cu + r * a0.cos(), cv + r * a0.sin());
+                                let w1 = self
+                                    .sketch
+                                    .plane
+                                    .to_world(cu + r * a1.cos(), cv + r * a1.sin());
+                                hover_segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+                                hover_segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
+                            }
+                        }
+                    }
+                    Selection::Point(id) => {
+                        let (x, y) = self.sketch.point_pos(id);
+                        Self::push_point_marker(&mut hover_segs, &self.sketch.plane, x, y, 5.0);
+                    }
+                }
+            }
+            self.viewport.set_hover(hover_segs);
+        }
+
+        // Drag-to-solve: press near a point grabs it; motion re-solves with
+        // that param marked dragged; release ends the drag. Box release is
+        // separate — a box never sets `dragging`.
+        if self.mode == Mode::Sketch && self.tool == Tool::None {
+            if press_started && let Some(plane_pos) = cursor_plane {
+                self.pointer_press(plane_pos);
+            }
+            if (self.dragging.is_some() || self.box_select.is_some())
+                && let Some(plane_pos) = cursor_plane
+            {
+                self.pointer_move(plane_pos);
+            }
+            if released {
+                if self.dragging.take().is_some() {
+                    self.drag_moved = false;
+                } else if let Some((start, _)) = self.box_select.take() {
+                    // The release position is the final box corner; a
+                    // zero-area box (plain click) selects nothing.
+                    let end = release_screen
+                        .and_then(|sp| {
+                            let ndc = glam::Vec2::new(
+                                2.0 * (sp.x - rect.left()) / rect.width() - 1.0,
+                                1.0 - 2.0 * (sp.y - rect.top()) / rect.height(),
+                            );
+                            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
+                            ray_plane_uv(origin, dir, self.sketch.plane)
+                        })
+                        .unwrap_or(start);
+                    self.box_select(start, end);
+                    self.drag_moved = false;
+                    self.sketch_dirty = true;
+                }
+            }
+        }
+
+        if viewport.clicked()
+            && click_routes_to_sketch(self.mode)
+            && !self.drag_moved
+            && let Some(screen_pos) = viewport.hover_pos()
+        {
+            let ndc = glam::Vec2::new(
+                2.0 * (screen_pos.x - rect.left()) / rect.width() - 1.0,
+                1.0 - 2.0 * (screen_pos.y - rect.top()) / rect.height(),
+            );
+            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
+            if let Some(plane_pos) = ray_plane_uv(origin, dir, self.sketch.plane) {
+                self.click(plane_pos, ctrl_down);
+            }
+        }
+
+        // The overlay re-renders whenever the sketch changes OR the cursor
+        // moves in a tool chain (rubber band) — cheap, so rebuild per frame
+        // while a tool is active.
+        if self.sketch_dirty || (self.tool != Tool::None && self.sketch_last_point.is_some()) {
+            let geo = self.sketch_segments(cursor_plane);
+            self.viewport.set_sketch(geo.normal, geo.highlighted);
+            self.sketch_dirty = false;
+        }
+
+        // One-time upload of the constant origin-plane geometry; the View
+        // menu's Show planes toggle only gates drawing.
+        if !self.planes_uploaded {
+            let (fills, edges) = plane_geometry();
+            self.viewport.set_planes(fills, edges);
+            self.planes_uploaded = true;
+        }
+
+        // The 3D viewport is the only part that needs the GPU.
+        let Some(render_state) = frame.wgpu_render_state() else {
+            return; // no GPU: grid/solid unavailable, but the UI above still worked
+        };
+        self.viewport.init(render_state);
+        // No startup demo solid: a new part starts empty — sketch first,
+        // extrude later (the extrude pipeline will populate the scene).
+
+        // Planes draw in both modes; the solid only in orbit mode.
+        self.viewport.paint(
+            ui,
+            render_state,
+            rect,
+            &self.camera,
+            self.mode == Mode::Orbit,
+            self.show_planes,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1542,7 +1821,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Line").click();
         harness.run();
-        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
             harness.event(egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -1643,7 +1922,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Rect").click();
         harness.run();
-        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
             harness.event(egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -1677,7 +1956,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Poly").click();
         harness.run();
-        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
             harness.event(egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -1715,7 +1994,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Arc").click();
         harness.run();
-        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
             harness.event(egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -1754,7 +2033,7 @@ mod tests {
         harness.run();
         harness.get_by_label("Line").click();
         harness.run();
-        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
             harness.event(egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -1828,7 +2107,6 @@ mod tests {
                 .accesskit_node()
                 .bounding_box()
                 .unwrap_or_else(|| panic!("no bounding box for {label}"));
-            let x = r.x0 + r.width() / 2.0;
             r.y0 + r.height() / 2.0
         };
         let (fy, ey, sy) = (y_of("File"), y_of("Edit"), y_of("Sketch"));
@@ -2012,7 +2290,7 @@ mod tests {
             "two selected points should offer Coincident, got {cs:?}"
         );
         // Applying it merges the positions on solve.
-        let _ = app.sketch.add_constraint(cs[0].clone());
+        let _ = app.sketch.add_constraint(cs[0]);
         app.re_solve();
         assert_eq!(app.sketch.point_pos(a), app.sketch.point_pos(b));
     }
@@ -2634,7 +2912,7 @@ mod tests {
         harness.get_by_label("Line").click();
         harness.run();
 
-        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
             harness.event(egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -2685,7 +2963,7 @@ mod tests {
         harness.get_by_label("Line").click();
         harness.run();
 
-        let mut click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
             harness.event(egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -2707,284 +2985,5 @@ mod tests {
         let app = harness.state_mut();
         assert_eq!(app.sketch.points.len(), 2, "two clicks → two points");
         assert_eq!(app.sketch.entities.len(), 1, "two clicks → one line");
-    }
-}
-
-impl eframe::App for ViewApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_rgb(24, 24, 28));
-        // All egui chrome comes first: the UI must work (and be testable)
-        // even when the wgpu render state is unavailable.
-        self.top_bars(ui);
-        self.properties_panel(ui);
-        self.feature_tree_panel(ui);
-
-        // Viewport click surface: takes the space BELOW the toolbar only, so
-        // it never overlaps the toolbar, menu or windows — no arbitration
-        // games, buttons always work, viewport always clickable.
-        let rect = ui.available_rect_before_wrap();
-        let viewport = ui.allocate_rect(rect, egui::Sense::click());
-        self.viewport_rect = Some(rect);
-
-        // Camera input: orbit/pan/zoom in 3D mode; pan/zoom in sketch mode.
-        let mut orbit = (0.0, 0.0);
-        let mut pan = (0.0, 0.0);
-        let mut zoom = 1.0f32;
-        let mut cancelled = false;
-        let mut delete_requested = false;
-        let mut cursor_plane: Option<(f64, f64)> = None;
-        let mut press_started = false;
-        let mut released = false;
-        let mut down = false;
-        let mut release_screen: Option<egui::Pos2> = None;
-        let mut hover_screen: Option<egui::Pos2> = None;
-        let mut ctrl_down = false;
-        ui.ctx().input(|i| {
-            let p = &i.pointer;
-            ctrl_down = i.modifiers.ctrl;
-            down = p.primary_down();
-            press_started = down && !self.was_primary_down;
-            released = !down && self.was_primary_down;
-            hover_screen = p.hover_pos();
-            if released {
-                release_screen = p.hover_pos();
-            }
-            // Orbit only when the drag started inside the viewport: a drag
-            // that began on a panel (resize handle, tree row) is that
-            // panel's gesture, not a camera rotation.
-            if self.mode == Mode::Orbit && p.primary_down() && self.viewport_drag {
-                let d = p.delta();
-                orbit = (d.x * 0.01, d.y * 0.01);
-            }
-            // Pan with middle/right-drag works in both modes.
-            if (p.middle_down() || p.secondary_down()) && self.viewport_drag {
-                let d = p.delta();
-                pan = (d.x, d.y);
-            } else {
-                // Esc or right-click cancels the active tool / chain;
-                // Delete removes the selected entity. Right-click only
-                // cancels when it happens inside the viewport — a click on
-                // a panel is that panel's business.
-                if i.key_pressed(egui::Key::Escape)
-                    || (p.secondary_clicked()
-                        && hover_screen
-                            .is_some_and(|h| self.viewport_rect.is_some_and(|r| r.contains(h))))
-                {
-                    cancelled = true;
-                }
-                if !self.selected.is_empty() && i.key_pressed(egui::Key::Delete) {
-                    delete_requested = true;
-                }
-            }
-            zoom = (1.0f32 - i.smooth_scroll_delta().y * 0.0015).max(1e-3);
-        });
-        self.camera.orbit(orbit.0, orbit.1);
-        self.camera.pan(pan.0 * 0.002, pan.1 * 0.002);
-        self.camera.zoom(zoom);
-        self.was_primary_down = down;
-        if press_started {
-            self.viewport_drag = hover_screen.is_some_and(|h| rect.contains(h));
-        }
-        if released {
-            self.viewport_drag = false;
-        }
-
-        if cancelled {
-            self.cancel_tool();
-            self.sketch_dirty = true;
-        }
-        if delete_requested {
-            self.delete_selected();
-        }
-
-        // Current cursor position on the sketch plane, for rubber-band
-        // previews and point dragging (needs the camera AFTER pan/zoom above).
-        if self.mode == Mode::Sketch
-            && let Some(hover) = ui.ctx().input(|i| i.pointer.hover_pos())
-            && rect.contains(hover)
-        {
-            let ndc = glam::Vec2::new(
-                2.0 * (hover.x - rect.left()) / rect.width() - 1.0,
-                1.0 - 2.0 * (hover.y - rect.top()) / rect.height(),
-            );
-            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
-            cursor_plane = ray_plane_uv(origin, dir, self.sketch.plane);
-        }
-
-        // Hover preview + rubber-band box outline, uploaded per frame while
-        // they are live (cheap buffers).
-        if self.mode == Mode::Sketch {
-            self.hover = cursor_plane.and_then(|p| self.hover_target(p));
-            let mut hover_segs = Vec::new();
-            if let Some((start, end)) = self.box_select {
-                let w0 = self.sketch.plane.to_world(start.0, start.1);
-                let w1 = self.sketch.plane.to_world(start.0, end.1);
-                let w2 = self.sketch.plane.to_world(end.0, end.1);
-                let w3 = self.sketch.plane.to_world(end.0, start.1);
-                for (a, b) in [(w0, w1), (w1, w2), (w2, w3), (w3, w0)] {
-                    hover_segs.push([a[0] as f32, a[1] as f32, a[2] as f32]);
-                    hover_segs.push([b[0] as f32, b[1] as f32, b[2] as f32]);
-                }
-            }
-            if let Some(h) = self.hover {
-                match h {
-                    Selection::Line(id) => {
-                        if let Some((p1, p2)) = self.sketch.entities.iter().find_map(|e| match *e {
-                            model::SketchEntity::Line { id: i, p1, p2 } if i == id => {
-                                Some((p1, p2))
-                            }
-                            _ => None,
-                        }) {
-                            let (au, av) = self.sketch.point_pos(p1);
-                            let (bu, bv) = self.sketch.point_pos(p2);
-                            let wa = self.sketch.plane.to_world(au, av);
-                            let wb = self.sketch.plane.to_world(bu, bv);
-                            hover_segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
-                            hover_segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
-                        }
-                    }
-                    Selection::Arc(id) => {
-                        if let Some(e) = self
-                            .sketch
-                            .entities
-                            .iter()
-                            .find(
-                                |e| matches!(e, model::SketchEntity::Arc { id: i, .. } if *i == id),
-                            )
-                            .copied()
-                        {
-                            let model::SketchEntity::Arc { id, .. } = e else {
-                                unreachable!()
-                            };
-                            let (c, a, b) = self.sketch.arc_points(id);
-                            Self::push_plane_arc(&mut hover_segs, &self.sketch.plane, c, a, b);
-                        }
-                    }
-                    Selection::Circle(id) => {
-                        if let Some(((cu, cv), r)) =
-                            self.sketch.entities.iter().find_map(|e| match *e {
-                                model::SketchEntity::Circle {
-                                    id: i,
-                                    center,
-                                    radius_param,
-                                    ..
-                                } if i == id => Some((
-                                    self.sketch.point_pos(center),
-                                    self.sketch.params[&radius_param],
-                                )),
-                                _ => None,
-                            })
-                        {
-                            let n = 32;
-                            for i in 0..n {
-                                let a0 = (i as f64) * std::f64::consts::TAU / n as f64;
-                                let a1 = ((i + 1) as f64) * std::f64::consts::TAU / n as f64;
-                                let w0 = self
-                                    .sketch
-                                    .plane
-                                    .to_world(cu + r * a0.cos(), cv + r * a0.sin());
-                                let w1 = self
-                                    .sketch
-                                    .plane
-                                    .to_world(cu + r * a1.cos(), cv + r * a1.sin());
-                                hover_segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
-                                hover_segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
-                            }
-                        }
-                    }
-                    Selection::Point(id) => {
-                        let (x, y) = self.sketch.point_pos(id);
-                        Self::push_point_marker(&mut hover_segs, &self.sketch.plane, x, y, 5.0);
-                    }
-                }
-            }
-            self.viewport.set_hover(hover_segs);
-        }
-
-        // Drag-to-solve: press near a point grabs it; motion re-solves with
-        // that param marked dragged; release ends the drag. Box release is
-        // separate — a box never sets `dragging`.
-        if self.mode == Mode::Sketch && self.tool == Tool::None {
-            if press_started && let Some(plane_pos) = cursor_plane {
-                self.pointer_press(plane_pos);
-            }
-            if (self.dragging.is_some() || self.box_select.is_some())
-                && let Some(plane_pos) = cursor_plane
-            {
-                self.pointer_move(plane_pos);
-            }
-            if released {
-                if self.dragging.take().is_some() {
-                    self.drag_moved = false;
-                } else if let Some((start, _)) = self.box_select.take() {
-                    // The release position is the final box corner; a
-                    // zero-area box (plain click) selects nothing.
-                    let end = release_screen
-                        .and_then(|sp| {
-                            let ndc = glam::Vec2::new(
-                                2.0 * (sp.x - rect.left()) / rect.width() - 1.0,
-                                1.0 - 2.0 * (sp.y - rect.top()) / rect.height(),
-                            );
-                            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
-                            ray_plane_uv(origin, dir, self.sketch.plane)
-                        })
-                        .unwrap_or(start);
-                    self.box_select(start, end);
-                    self.drag_moved = false;
-                    self.sketch_dirty = true;
-                }
-            }
-        }
-
-        if viewport.clicked()
-            && click_routes_to_sketch(self.mode)
-            && !self.drag_moved
-            && let Some(screen_pos) = viewport.hover_pos()
-        {
-            let ndc = glam::Vec2::new(
-                2.0 * (screen_pos.x - rect.left()) / rect.width() - 1.0,
-                1.0 - 2.0 * (screen_pos.y - rect.top()) / rect.height(),
-            );
-            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
-            if let Some(plane_pos) = ray_plane_uv(origin, dir, self.sketch.plane) {
-                self.click(plane_pos, ctrl_down);
-            }
-        }
-
-        // The overlay re-renders whenever the sketch changes OR the cursor
-        // moves in a tool chain (rubber band) — cheap, so rebuild per frame
-        // while a tool is active.
-        if self.sketch_dirty || (self.tool != Tool::None && self.sketch_last_point.is_some()) {
-            let geo = self.sketch_segments(cursor_plane);
-            self.viewport.set_sketch(geo.normal, geo.highlighted);
-            self.sketch_dirty = false;
-        }
-
-        // One-time upload of the constant origin-plane geometry; the View
-        // menu's Show planes toggle only gates drawing.
-        if !self.planes_uploaded {
-            let (fills, edges) = plane_geometry();
-            self.viewport.set_planes(fills, edges);
-            self.planes_uploaded = true;
-        }
-
-        // The 3D viewport is the only part that needs the GPU.
-        let Some(render_state) = frame.wgpu_render_state() else {
-            return; // no GPU: grid/solid unavailable, but the UI above still worked
-        };
-        self.viewport.init(render_state);
-        // No startup demo solid: a new part starts empty — sketch first,
-        // extrude later (the extrude pipeline will populate the scene).
-
-        // Planes draw in both modes; the solid only in orbit mode.
-        self.viewport.paint(
-            ui,
-            render_state,
-            rect,
-            &self.camera,
-            self.mode == Mode::Orbit,
-            self.show_planes,
-        );
     }
 }

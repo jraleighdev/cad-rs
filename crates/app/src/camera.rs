@@ -139,10 +139,12 @@ mod tests {
     #[test]
     fn unproject_center_hits_origin() {
         // Sketch camera: on the +Z axis looking along the plane normal.
-        let mut cam = Camera::default();
-        cam.target = Vec3::ZERO;
-        cam.yaw = 90.0_f32.to_radians();
-        cam.pitch = 0.0;
+        let cam = Camera {
+            target: Vec3::ZERO,
+            yaw: 90.0_f32.to_radians(),
+            pitch: 0.0,
+            ..Camera::default()
+        };
         let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
         let hit = ray_plane_uv(origin, dir, model::Plane::XY).expect("ray should hit plane");
         let hit = glam::Vec2::new(hit.0 as f32, hit.1 as f32);
@@ -151,10 +153,12 @@ mod tests {
 
     #[test]
     fn unproject_corners_consistent() {
-        let mut cam = Camera::default();
-        cam.target = Vec3::ZERO;
-        cam.yaw = 90.0_f32.to_radians();
-        cam.pitch = 0.0;
+        let cam = Camera {
+            target: Vec3::ZERO,
+            yaw: 90.0_f32.to_radians(),
+            pitch: 0.0,
+            ..Camera::default()
+        };
         for sx in [-1.0, 1.0] {
             for sy in [-1.0, 1.0] {
                 let (origin, dir) = cam.view_ray(glam::Vec2::new(sx, sy), 1.0);
@@ -177,10 +181,12 @@ mod tests {
     #[test]
     fn ray_parallel_to_plane_returns_none() {
         // Camera in the z=0 plane looking along it: ray parallel → no hit.
-        let mut cam = Camera::default();
-        cam.pitch = 0.0;
-        cam.yaw = 0.0;
-        cam.target = Vec3::new(0.0, 100.0, 0.0);
+        let cam = Camera {
+            pitch: 0.0,
+            yaw: 0.0,
+            target: Vec3::new(0.0, 100.0, 0.0),
+            ..Camera::default()
+        };
         let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
         assert!(ray_plane_uv(origin, dir, model::Plane::XY).is_none());
     }
@@ -188,10 +194,12 @@ mod tests {
     #[test]
     fn unproject_yz_plane_center_and_corners() {
         // Sketch camera for YZ sits on +X looking at the origin; up stays Y.
-        let mut cam = Camera::default();
-        cam.target = Vec3::ZERO;
-        cam.yaw = 0.0;
-        cam.pitch = 0.0;
+        let cam = Camera {
+            target: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            ..Camera::default()
+        };
         let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
         let (u, v) = ray_plane_uv(origin, dir, model::Plane::YZ).expect("ray should hit YZ");
         assert!(u.abs() < 1e-2 && v.abs() < 1e-2, "center hit {u},{v}");
@@ -207,10 +215,12 @@ mod tests {
     #[test]
     fn unproject_xz_plane_center() {
         // XZ is viewed along its ±Y normal; the camera needs a non-Y up.
-        let mut cam = Camera::default();
-        cam.target = Vec3::ZERO;
-        cam.up = Vec3::Z;
-        cam.pitch = 89.0_f32.to_radians(); // nearly straight down −Y
+        let cam = Camera {
+            target: Vec3::ZERO,
+            up: Vec3::Z,
+            pitch: 89.0_f32.to_radians(), // nearly straight down −Y
+            ..Camera::default()
+        };
         let (origin, dir) = cam.view_ray(glam::Vec2::ZERO, 1.0);
         let (u, v) = ray_plane_uv(origin, dir, model::Plane::XZ).expect("ray should hit XZ");
         assert!(u.abs() < 2.0 && v.abs() < 2.0, "center hit {u},{v}");
