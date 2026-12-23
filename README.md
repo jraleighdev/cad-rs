@@ -43,6 +43,10 @@ shapes that get tessellated for the GPU. Sketching always happens on one of the 
 origin planes, in millimeters, with the solver as the single source of truth for where
 every point sits.
 
+Key dependencies: OCCT (the Open CASCADE geometry kernel, via `opencascade-sys`),
+SolveSpace's `libslvs` constraint solver (vendored under `third_party/`), `egui` +
+`wgpu` for UI and rendering, and `glam` for math.
+
 ## Building it
 
 Prerequisites: a Rust toolchain (2024 edition), plus CMake and a C++ compiler — the
