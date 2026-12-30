@@ -768,13 +768,19 @@ impl ViewApp {
     fn rename_variable(&mut self, old: &str, new: &str) -> Result<(), String> {
         let new = new.trim();
         if new.is_empty() {
-            return Err("variable name cannot be empty".to_string());
+            let msg = "variable name cannot be empty".to_string();
+            self.status_hint = Some(msg.clone());
+            return Err(msg);
         }
         if self.variables.iter().any(|v| v.name == new) {
-            return Err(format!("variable '{new}' already exists"));
+            let msg = format!("variable '{new}' already exists");
+            self.status_hint = Some(msg.clone());
+            return Err(msg);
         }
         let Some(row) = self.variables.iter_mut().find(|v| v.name == old) else {
-            return Err(format!("variable '{old}' does not exist"));
+            let msg = format!("variable '{old}' does not exist");
+            self.status_hint = Some(msg.clone());
+            return Err(msg);
         };
         row.name = new.to_string();
         for idx in 0..self.sketch.constraints.len() {
@@ -809,11 +815,27 @@ impl ViewApp {
     fn bind_by_name(&mut self, idx: u32, typed: &str) -> Result<(), String> {
         let typed = typed.trim();
         if typed.is_empty() {
+            // Clearing a bound dimension's name unbinds it (value stays);
+            // clearing an unbound one is nothing to do.
+            if self.sketch.dimension_var(idx).is_some() {
+                let _ = self.sketch.bind_dimension(idx, None);
+                self.re_solve();
+                return Ok(());
+            }
             self.status_hint = Some("name cannot be empty".to_string());
             return Err("variable name cannot be empty".to_string());
         }
-        // A plain number: unbind and set a fixed value.
-        if let Ok(number) = typed.parse::<f64>() {
+        // Committing the name that is already there is nothing to do —
+        // clicking through the box must not mark the part dirty.
+        if self.sketch.dimension_var(idx) == Some(typed) {
+            return Ok(());
+        }
+        // A plain finite number: unbind and set a fixed value. Rust's f64
+        // parser also accepts "inf"/"NaN" — those take the name path
+        // instead; an infinite value must never reach the solver.
+        if let Ok(number) = typed.parse::<f64>()
+            && number.is_finite()
+        {
             let _ = self.sketch.bind_dimension(idx, None);
             let _ = self.sketch.set_dimension(idx, number.max(0.01));
             self.re_solve();
@@ -1567,19 +1589,20 @@ impl ViewApp {
                                         ui.label(format!("{mark}dist"));
                                         // Name box: the bound variable's name, or
                                         // the "value" hint when unbound. Commit on
-                                        // focus loss — per-keystroke binds would
-                                        // create a variable per keystroke.
-                                        let mut name_buf = self
-                                            .sketch
-                                            .dimension_var(idx)
-                                            .unwrap_or_default()
-                                            .to_string();
+                                        // focus loss, only when the text changed —
+                                        // per-keystroke binds would create a
+                                        // variable per keystroke, and every
+                                        // focus loss must not re-solve.
+                                        let current_name =
+                                            self.sketch.dimension_var(idx).unwrap_or_default().to_string();
+                                        let mut name_buf = current_name.clone();
                                         let name_edit = ui.add(
                                             egui::TextEdit::singleline(&mut name_buf)
                                                 .desired_width(55.0)
                                                 .hint_text("value"),
                                         );
                                         if name_edit.lost_focus()
+                                            && name_buf != current_name
                                             && self.bind_by_name(idx, &name_buf).is_ok()
                                         {
                                             re_solve_needed = true;
@@ -1609,17 +1632,16 @@ impl ViewApp {
                                     }
                                     model::SketchConstraint::Diameter { value, .. } => {
                                         ui.label(format!("{mark}⌀"));
-                                        let mut name_buf = self
-                                            .sketch
-                                            .dimension_var(idx)
-                                            .unwrap_or_default()
-                                            .to_string();
+                                        let current_name =
+                                            self.sketch.dimension_var(idx).unwrap_or_default().to_string();
+                                        let mut name_buf = current_name.clone();
                                         let name_edit = ui.add(
                                             egui::TextEdit::singleline(&mut name_buf)
                                                 .desired_width(55.0)
                                                 .hint_text("value"),
                                         );
                                         if name_edit.lost_focus()
+                                            && name_buf != current_name
                                             && self.bind_by_name(idx, &name_buf).is_ok()
                                         {
                                             re_solve_needed = true;
@@ -2424,6 +2446,95 @@ mod tests {
         };
         assert_eq!(*value, 40.0, "dimension follows the variable's value");
         assert_eq!(app.variables.len(), 1, "no duplicate row");
+    }
+
+    #[test]
+    fn clearing_bound_name_unbinds() {
+        // The spec's Goals: clearing a bound dimension's name field unbinds.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
+        app.variables.push(model::Variable {
+            name: "width".to_string(),
+            value: 30.0,
+        });
+        assert!(app.bind_by_name(idx, "").is_ok(), "clearing unbinds");
+        assert_eq!(app.sketch.dimension_var(idx), None);
+        let model::SketchConstraint::Distance { value, .. } = &app.sketch.constraints[0] else {
+            unreachable!()
+        };
+        assert_eq!(*value, 30.0, "value keeps its last number");
+        assert_eq!(app.variables.len(), 1, "unused variables are kept, not GC'd");
+    }
+
+    #[test]
+    fn rebinding_same_name_is_a_no_op() {
+        // Clicking through a bound name box must not mark the part dirty.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
+        app.variables.push(model::Variable {
+            name: "width".to_string(),
+            value: 30.0,
+        });
+        app.part_dirty = false;
+        assert!(app.bind_by_name(idx, "width").is_ok());
+        assert!(!app.part_dirty, "same name commits nothing");
+        assert!(app.status_hint.is_none());
+    }
+
+    #[test]
+    fn typing_infinite_number_never_reaches_the_solver() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        // "inf" parses as a number but is not finite — it must not become
+        // a dimension value; it takes the name path instead.
+        assert!(app.bind_by_name(idx, "inf").is_ok());
+        let model::SketchConstraint::Distance { value, .. } = &app.sketch.constraints[0] else {
+            unreachable!()
+        };
+        assert!(value.is_finite(), "no infinite value reaches the solver");
+        assert_eq!(app.sketch.dimension_var(idx), Some("inf"));
+    }
+
+    #[test]
+    fn refused_rename_sets_a_status_hint() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.variables.push(model::Variable {
+            name: "width".to_string(),
+            value: 50.0,
+        });
+        app.variables.push(model::Variable {
+            name: "height".to_string(),
+            value: 10.0,
+        });
+        assert!(app.rename_variable("height", "width").is_err());
+        assert!(
+            app.status_hint.is_some(),
+            "a refused rename tells the user why"
+        );
     }
 
     #[test]
