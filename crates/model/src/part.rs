@@ -9,6 +9,13 @@ use crate::sketch::{Sketch, SketchData};
 
 pub const PART_VERSION: u32 = 1;
 
+/// A named number on the part that dimensions can bind to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Variable {
+    pub name: String,
+    pub value: f64,
+}
+
 /// A saved part: version header, name, and its features' sketches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Part {
@@ -16,6 +23,10 @@ pub struct Part {
     pub version: u32,
     pub name: String,
     pub features: Vec<PartFeature>,
+    /// Named numbers dimensions bind to. Kept in declaration order;
+    /// names are unique (enforced by the app's create/rename paths).
+    #[serde(default)]
+    pub variables: Vec<Variable>,
 }
 
 /// One feature in the tree; a slice is one feature holding one sketch.
@@ -64,6 +75,7 @@ impl Part {
                 name: "Feature 1".to_string(),
                 sketches: vec![SketchData::from(sketch)],
             }],
+            variables: Vec::new(),
         }
     }
 

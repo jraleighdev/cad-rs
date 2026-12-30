@@ -1074,6 +1074,7 @@ impl ViewApp {
             return vec![model::SketchConstraint::Diameter {
                 circle: id,
                 value: 2.0 * r,
+                var: None,
             }];
         }
         match (first_line, second_line) {
@@ -1125,6 +1126,7 @@ impl ViewApp {
                 model::SketchConstraint::Diameter {
                     circle: id,
                     value: 2.0 * r,
+                    var: None,
                 }
             }
             Selection::Line(id) => {
@@ -1140,6 +1142,7 @@ impl ViewApp {
                     a,
                     b,
                     value: ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt(),
+                    var: None,
                 }
             }
             Selection::Circle(id) => {
@@ -1156,6 +1159,7 @@ impl ViewApp {
                 model::SketchConstraint::Diameter {
                     circle: id,
                     value: radius * 2.0,
+                    var: None,
                 }
             }
             Selection::Point(_) => return,
@@ -2608,7 +2612,7 @@ mod tests {
             "two selected points should offer Coincident, got {cs:?}"
         );
         // Applying it merges the positions on solve.
-        let _ = app.sketch.add_constraint(cs[0]);
+        let _ = app.sketch.add_constraint(cs[0].clone());
         app.re_solve();
         assert_eq!(app.sketch.point_pos(a), app.sketch.point_pos(b));
     }
@@ -2630,7 +2634,7 @@ mod tests {
             .iter()
             .find(|c| matches!(c, model::SketchConstraint::Diameter { .. }))
             .expect("diameter added for arc selection");
-        let model::SketchConstraint::Diameter { circle, value } = *dia else {
+        let model::SketchConstraint::Diameter { circle, value, .. } = dia.clone() else {
             unreachable!()
         };
         assert_eq!(circle, arc);

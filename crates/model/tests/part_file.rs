@@ -6,7 +6,7 @@ fn sketch_json_roundtrip() {
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(50.0, 0.0);
     let _ = sk.add_line(a, b);
-    let _ = sk.add_constraint(SketchConstraint::Distance { a, b, value: 50.0 });
+    let _ = sk.add_constraint(SketchConstraint::Distance { a, b, value: 50.0, var: None });
     let json = serde_json::to_string(&sk).unwrap();
     let back: Sketch = serde_json::from_str(&json).unwrap();
     assert_eq!(back.plane, Plane::YZ);
@@ -45,7 +45,7 @@ fn part_file_roundtrip_solves() {
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(50.0, 0.0);
     let _ = sk.add_line(a, b);
-    let _ = sk.add_constraint(SketchConstraint::Distance { a, b, value: 50.0 });
+    let _ = sk.add_constraint(SketchConstraint::Distance { a, b, value: 50.0, var: None });
 
     let path = temp_file("roundtrip");
     Part::from_sketch("bracket", &sk).save(&path).unwrap();

@@ -70,11 +70,24 @@ fn shared_point_of(a: u32, b: u32, entities: &[SketchEntity]) -> Option<u32> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SketchConstraint {
     Coincident { a: u32, b: u32 },
-    Distance { a: u32, b: u32, value: f64 },
-    Diameter { circle: u32, value: f64 },
+    Distance {
+        a: u32,
+        b: u32,
+        value: f64,
+        /// Bound variable name; `None` (or absent in old files) is a
+        /// plain fixed dimension. The solver reads `value` only.
+        #[serde(default)]
+        var: Option<String>,
+    },
+    Diameter {
+        circle: u32,
+        value: f64,
+        #[serde(default)]
+        var: Option<String>,
+    },
     Horizontal { line: u32 },
     Vertical { line: u32 },
     Parallel { a: u32, b: u32 },
@@ -351,6 +364,33 @@ impl Sketch {
         }
     }
 
+    /// Bind or unbind a dimension's variable tag by index. The embedded
+    /// value is untouched — the caller decides it.
+    pub fn bind_dimension(&mut self, index: u32, var: Option<String>) -> Result<(), SketchError> {
+        let c = self
+            .constraints
+            .get_mut(index as usize)
+            .ok_or(SketchError::UnknownConstraint)?;
+        match c {
+            SketchConstraint::Distance { var: v, .. } | SketchConstraint::Diameter { var: v, .. } => {
+                *v = var;
+                Ok(())
+            }
+            _ => Err(SketchError::UnknownConstraint),
+        }
+    }
+
+    /// The variable name a dimensioned constraint is bound to, if any.
+    pub fn dimension_var(&self, index: u32) -> Option<&str> {
+        let c = self.constraints.get(index as usize)?;
+        match c {
+            SketchConstraint::Distance { var, .. } | SketchConstraint::Diameter { var, .. } => {
+                var.as_deref()
+            }
+            _ => None,
+        }
+    }
+
     /// Remove a constraint by index.
     pub fn remove_constraint(&mut self, index: u32) {
         if (index as usize) < self.constraints.len() {
@@ -560,10 +600,10 @@ impl Sketch {
             match *c {                SketchConstraint::Coincident { a, b } => {
                     sys.add_constraint_coincident(handle, WORKPLANE, a, b)
                 }
-                SketchConstraint::Distance { a, b, value } => {
+                SketchConstraint::Distance { a, b, value, .. } => {
                     sys.add_constraint_distance(handle, WORKPLANE, a, b, value);
                 }
-                SketchConstraint::Diameter { circle, value } => {
+                SketchConstraint::Diameter { circle, value, .. } => {
                     sys.add_constraint_diameter(handle, circle, value);
                 }
                 SketchConstraint::Horizontal { line } => {
