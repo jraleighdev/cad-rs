@@ -38,13 +38,20 @@ So this is a UI-only change in `crates/app/src/main.rs`.
 
 ## Non-goals (this change)
 
-- No in-canvas dimension rendering (dimensions live in the Dimensions
-  panel, same as today).
 - No other dimension types between points (angle, point-to-line) —
   Distance only.
 - No auto-adding of points: the tool dimensions *existing* sketch points.
   A click away from any point is ignored with a status hint.
 - No solver or model changes.
+
+### Amendment 2026-12-30 (requester, via plan review)
+
+The original non-goal "no in-canvas dimension rendering" is overridden:
+dimensions must render in the canvas — a connector line between what the
+dimension measures plus the value label — or the user cannot see what a
+dimension is connected to. This applies to all dimensions (line-length
+Distance, Diameter, and the new point-to-point Distance), in both modes
+(the overlay draws in both).
 
 ## Anti-goals (would make this a failure)
 
