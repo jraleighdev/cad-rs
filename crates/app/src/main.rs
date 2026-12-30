@@ -92,6 +92,9 @@ struct ViewApp {
     file_path: Option<PathBuf>,
     /// Unsaved changes exist (set by re_solve and select_plane).
     part_dirty: bool,
+    /// The part's named variables (the panel table); saved into the part
+    /// file and kept on load.
+    variables: Vec<model::Variable>,
 }
 
 impl Default for ViewApp {
@@ -105,6 +108,7 @@ impl Default for ViewApp {
             mode: Mode::default(),
             tool: Tool::default(),
             sketch: model::Sketch::default(),
+            variables: Vec::new(),
             // First-frame overlay upload: the sketch_dirty gate in ui()
             // must pass at startup so the origin marker draws immediately.
             sketch_dirty: true,
@@ -728,6 +732,71 @@ impl ViewApp {
         self.part_dirty = true;
     }
 
+    /// Set variable `name` to `value` (creating it if new) and push the
+    /// number into every dimension in the live sketch bound to it, then
+    /// re-solve once. Returns how many dimensions were touched — the
+    /// multi-sketch future iterates this helper per live sketch.
+    fn apply_variable(&mut self, name: &str, value: f64) -> usize {
+        if let Some(v) = self.variables.iter_mut().find(|v| v.name == name) {
+            v.value = value;
+        } else {
+            self.variables.push(model::Variable {
+                name: name.to_string(),
+                value,
+            });
+        }
+        let mut touched = 0;
+        for idx in 0..self.sketch.constraints.len() {
+            if self.sketch.dimension_var(idx as u32) == Some(name)
+                && self.sketch.set_dimension(idx as u32, value).is_ok()
+            {
+                touched += 1;
+            }
+        }
+        self.re_solve();
+        touched
+    }
+
+    /// Rename a variable and rewrite every binding in the live sketch.
+    /// Refuses whole on a blank or already-taken name — the table and the
+    /// tags must never disagree.
+    fn rename_variable(&mut self, old: &str, new: &str) -> Result<(), String> {
+        let new = new.trim();
+        if new.is_empty() {
+            return Err("variable name cannot be empty".to_string());
+        }
+        if self.variables.iter().any(|v| v.name == new) {
+            return Err(format!("variable '{new}' already exists"));
+        }
+        let Some(row) = self.variables.iter_mut().find(|v| v.name == old) else {
+            return Err(format!("variable '{old}' does not exist"));
+        };
+        row.name = new.to_string();
+        for idx in 0..self.sketch.constraints.len() {
+            if self.sketch.dimension_var(idx as u32) == Some(old) {
+                let _ = self.sketch.bind_dimension(idx as u32, Some(new.to_string()));
+            }
+        }
+        self.part_dirty = true;
+        Ok(())
+    }
+
+    /// Delete a variable: its dimensions unbind and keep their last value
+    /// as plain fixed dimensions.
+    fn delete_variable(&mut self, name: &str) -> usize {
+        self.variables.retain(|v| v.name != name);
+        let mut unbound = 0;
+        for idx in 0..self.sketch.constraints.len() {
+            if self.sketch.dimension_var(idx as u32) == Some(name)
+                && self.sketch.bind_dimension(idx as u32, None).is_ok()
+            {
+                unbound += 1;
+            }
+        }
+        self.part_dirty = true;
+        unbound
+    }
+
     /// Blank part: fresh sketch, no file path, back to "Untitled".
     fn new_part(&mut self) {
         self.sketch = model::Sketch::new();
@@ -740,6 +809,7 @@ impl ViewApp {
         self.last_status = None;
         self.file_path = None;
         self.part_name = "Untitled".to_string();
+        self.variables.clear();
         self.re_solve();
         // A just-created empty part is not an unsaved change.
         self.part_dirty = false;
@@ -747,7 +817,9 @@ impl ViewApp {
 
     /// Save the current sketch as a part document at `path`.
     fn save_to_path(&mut self, path: PathBuf) {
-        match model::Part::from_sketch(&self.part_name, &self.sketch).save(&path) {
+        let mut part = model::Part::from_sketch(&self.part_name, &self.sketch);
+        part.variables = self.variables.clone();
+        match part.save(&path) {
             Ok(()) => {
                 self.file_path = Some(path);
                 self.part_dirty = false;
@@ -761,6 +833,7 @@ impl ViewApp {
         match model::Part::load(&path) {
             Ok(part) => {
                 self.part_name = part.name.clone();
+                self.variables = part.variables.clone();
                 self.sketch = part.into_first_sketch().unwrap_or_default();
                 self.tool = Tool::None;
                 self.sketch_last_point = None;
@@ -1381,6 +1454,8 @@ impl ViewApp {
     fn properties_panel(&mut self, ui: &mut egui::Ui) {
         let mut re_solve_needed = false;
         let constraints = self.sketch.constraints.clone();
+        // Snapshot for the table rows; edits apply after the row loop.
+        let variables = self.variables.clone();
         egui::Panel::right("Properties")
             .resizable(true)
             .default_size(220.0)
@@ -1392,6 +1467,54 @@ impl ViewApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        // Variables table (both modes, like the panel today):
+                        // name (renameable), value, bound-dimension count, delete.
+                        let mut renames: Vec<(String, String)> = Vec::new();
+                        let mut applies: Vec<(String, f64)> = Vec::new();
+                        let mut deletes: Vec<String> = Vec::new();
+                        ui.heading("Variables");
+                        for row in &variables {
+                            let bound = constraints
+                                .iter()
+                                .filter(|c| match c {
+                                    model::SketchConstraint::Distance { var: Some(v), .. }
+                                    | model::SketchConstraint::Diameter { var: Some(v), .. } => {
+                                        v == &row.name
+                                    }
+                                    _ => false,
+                                })
+                                .count();
+                            ui.horizontal(|ui| {
+                                let mut name_buf = row.name.clone();
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut name_buf)
+                                            .desired_width(70.0),
+                                    )
+                                    .changed()
+                                {
+                                    renames.push((row.name.clone(), name_buf));
+                                }
+                                let mut val = row.value;
+                                if ui.add(egui::DragValue::new(&mut val).speed(0.5)).changed() {
+                                    applies.push((row.name.clone(), val));
+                                }
+                                ui.label(format!("{bound} dim"));
+                                if ui.button("X").clicked() {
+                                    deletes.push(row.name.clone());
+                                }
+                            });
+                        }
+                        for (old, new) in renames {
+                            let _ = self.rename_variable(&old, &new);
+                        }
+                        for (name, val) in applies {
+                            self.apply_variable(&name, val);
+                        }
+                        for name in deletes {
+                            self.delete_variable(&name);
+                        }
+                        ui.separator();
                         for (idx, c) in constraints.iter().enumerate() {
                             let failed = self.sketch.failed_constraints.contains(&idx);
                             ui.horizontal(|ui| {
@@ -1981,12 +2104,188 @@ mod tests {
     }
 
     #[test]
+    fn variables_table_renders() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            // Render-presence test: the row widgets are unnamed (a TextEdit
+            // and a DragValue), which trips the a11y-name check.
+            .with_accessibility_check(false)
+            .build_eframe(|_cc| {
+                let mut app = ViewApp::default();
+                app.enter_sketch();
+                app.variables.push(model::Variable {
+                    name: "width".to_string(),
+                    value: 50.0,
+                });
+                app
+            });
+        harness.run();
+        harness.get_by_label("Variables");
+        harness.get_by_label("0 dim");
+    }
+
+    #[test]
     fn edits_mark_part_dirty() {
         let mut app = ViewApp::default();
         app.enter_sketch();
         assert!(!app.part_dirty);
         app.re_solve();
         assert!(app.part_dirty);
+    }
+
+    #[test]
+    fn apply_variable_propagates_to_all_bound_dimensions() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
+        // Applying a variable that doesn't exist yet creates it at the value.
+        assert_eq!(app.apply_variable("width", 40.0), 1);
+        assert_eq!(app.sketch.dimension_var(idx), Some("width"));
+        let model::SketchConstraint::Distance { value, .. } = &app.sketch.constraints[0] else {
+            unreachable!()
+        };
+        assert_eq!(*value, 40.0);
+        assert_eq!(app.variables.len(), 1);
+        assert_eq!(app.variables[0].name, "width");
+        assert_eq!(app.variables[0].value, 40.0);
+        // Second bound dimension: one call touches every bound dimension.
+        let c = app.sketch.add_point(80.0, 0.0);
+        let d = app.sketch.add_point(120.0, 0.0);
+        let _ = app.sketch.add_line(c, d);
+        let idx2 = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a: c, b: d, value: 40.0, var: None })
+            .unwrap();
+        app.sketch.bind_dimension(idx2, Some("width".to_string())).unwrap();
+        assert_eq!(app.apply_variable("width", 25.0), 2);
+        let model::SketchConstraint::Distance { value: v1, .. } = &app.sketch.constraints[0] else {
+            unreachable!()
+        };
+        let model::SketchConstraint::Distance { value: v2, .. } = &app.sketch.constraints[1] else {
+            unreachable!()
+        };
+        assert_eq!((*v1, *v2), (25.0, 25.0), "both bound dimensions follow");
+        assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
+    }
+    #[test]
+    fn rename_variable_rewrites_bindings() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None })
+            .unwrap();
+        app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
+        app.variables.push(model::Variable {
+            name: "width".to_string(),
+            value: 50.0,
+        });
+        app.variables.push(model::Variable {
+            name: "height".to_string(),
+            value: 10.0,
+        });
+
+        assert!(app.rename_variable("width", "plate_w").is_ok());
+        assert_eq!(app.sketch.dimension_var(idx), Some("plate_w"), "no stale tag");
+        assert_eq!(app.variables[0].name, "plate_w");
+        assert_eq!(app.variables[0].value, 50.0, "rename keeps the value");
+
+        // Taken and blank names are refused whole.
+        assert!(app.rename_variable("height", "plate_w").is_err(), "name taken");
+        assert!(app.rename_variable("height", "   ").is_err(), "blank name");
+        assert_eq!(app.variables[1].name, "height", "refused rename changes nothing");
+        assert_eq!(app.sketch.dimension_var(idx), Some("plate_w"));
+    }
+
+    #[test]
+    fn deleting_variable_unbinds_keeping_values() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None })
+            .unwrap();
+        app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
+        app.variables.push(model::Variable {
+            name: "width".to_string(),
+            value: 50.0,
+        });
+
+        assert_eq!(app.delete_variable("width"), 1);
+        assert!(app.variables.is_empty(), "row gone from the table");
+        assert_eq!(app.sketch.dimension_var(idx), None, "unbinds the dimension");
+        let model::SketchConstraint::Distance { value, .. } = app.sketch.constraints[0] else {
+            unreachable!()
+        };
+        assert_eq!(value, 50.0, "last value stays as a plain fixed dimension");
+    }
+
+    #[test]
+    fn variables_roundtrip_through_part_file() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None })
+            .unwrap();
+        app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
+        app.variables.push(model::Variable {
+            name: "width".to_string(),
+            value: 40.0,
+        });
+        app.part_name = "bracket".to_string();
+        let path = std::env::temp_dir().join(format!("cadrs-vars-{}.cadrs", std::process::id()));
+        app.save_to_path(path.clone());
+
+        let mut fresh = ViewApp::default();
+        fresh.open_from_path(path.clone());
+        assert_eq!(
+            fresh.variables,
+            vec![model::Variable {
+                name: "width".to_string(),
+                value: 40.0,
+            }],
+            "variable table survives the file"
+        );
+        assert_eq!(
+            fresh.sketch.dimension_var(idx),
+            Some("width"),
+            "binding tag survives the file"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn blank_part_wipes_variables_clear_keeps_them() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.variables.push(model::Variable {
+            name: "width".to_string(),
+            value: 50.0,
+        });
+        // Sketch-level Clear keeps the part's variable table.
+        app.sketch = model::Sketch::new();
+        assert!(!app.variables.is_empty(), "Clear keeps variables");
+        // Blank part wipes it.
+        app.new_part();
+        assert!(app.variables.is_empty(), "Blank part wipes variables");
     }
 
     #[test]
