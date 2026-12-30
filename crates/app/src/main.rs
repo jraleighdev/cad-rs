@@ -1536,11 +1536,10 @@ impl ViewApp {
                     .show(ui, |ui| {
                         // Variables table (both modes, like the panel today):
                         // name (renameable), value, bound-dimension count, delete.
-                        let mut renames: Vec<(String, String)> = Vec::new();
                         let mut applies: Vec<(String, f64)> = Vec::new();
                         let mut deletes: Vec<String> = Vec::new();
                         ui.heading("Variables");
-                        for row in &variables {
+                        for (row_idx, row) in variables.iter().enumerate() {
                             let bound = constraints
                                 .iter()
                                 .filter(|c| match c {
@@ -1552,12 +1551,15 @@ impl ViewApp {
                                 })
                                 .count();
                             ui.horizontal(|ui| {
-                                let mut name_buf = row.name.clone();
-                                let name_edit = ui.add(
-                                    egui::TextEdit::singleline(&mut name_buf).desired_width(70.0),
-                                );
-                                if name_edit.lost_focus() && name_buf != row.name {
-                                    renames.push((row.name.clone(), name_buf));
+                                if let Some(typed) = retained_text_box(
+                                    ui,
+                                    egui::Id::unique(("variable_name", row_idx)),
+                                    &row.name,
+                                    70.0,
+                                    "",
+                                ) {
+                                    // rename_variable sets a status hint on refusal.
+                                    let _ = self.rename_variable(&row.name, &typed);
                                 }
                                 let mut val = row.value;
                                 if ui.add(egui::DragValue::new(&mut val).speed(0.5)).changed() {
@@ -1568,9 +1570,6 @@ impl ViewApp {
                                     deletes.push(row.name.clone());
                                 }
                             });
-                        }
-                        for (old, new) in renames {
-                            let _ = self.rename_variable(&old, &new);
                         }
                         for (name, val) in applies {
                             self.apply_variable(&name, val);
@@ -1588,22 +1587,17 @@ impl ViewApp {
                                     model::SketchConstraint::Distance { value, .. } => {
                                         ui.label(format!("{mark}dist"));
                                         // Name box: the bound variable's name, or
-                                        // the "value" hint when unbound. Commit on
-                                        // focus loss, only when the text changed —
-                                        // per-keystroke binds would create a
-                                        // variable per keystroke, and every
-                                        // focus loss must not re-solve.
+                                        // the "name" hint when unbound. Commits on
+                                        // focus loss with changed text only.
                                         let current_name =
                                             self.sketch.dimension_var(idx).unwrap_or_default().to_string();
-                                        let mut name_buf = current_name.clone();
-                                        let name_edit = ui.add(
-                                            egui::TextEdit::singleline(&mut name_buf)
-                                                .desired_width(55.0)
-                                                .hint_text("value"),
-                                        );
-                                        if name_edit.lost_focus()
-                                            && name_buf != current_name
-                                            && self.bind_by_name(idx, &name_buf).is_ok()
+                                        if let Some(typed) = retained_text_box(
+                                            ui,
+                                            egui::Id::unique(("dimension_name", idx)),
+                                            &current_name,
+                                            55.0,
+                                            "name",
+                                        ) && self.bind_by_name(idx, &typed).is_ok()
                                         {
                                             re_solve_needed = true;
                                         }
@@ -1634,15 +1628,13 @@ impl ViewApp {
                                         ui.label(format!("{mark}⌀"));
                                         let current_name =
                                             self.sketch.dimension_var(idx).unwrap_or_default().to_string();
-                                        let mut name_buf = current_name.clone();
-                                        let name_edit = ui.add(
-                                            egui::TextEdit::singleline(&mut name_buf)
-                                                .desired_width(55.0)
-                                                .hint_text("value"),
-                                        );
-                                        if name_edit.lost_focus()
-                                            && name_buf != current_name
-                                            && self.bind_by_name(idx, &name_buf).is_ok()
+                                        if let Some(typed) = retained_text_box(
+                                            ui,
+                                            egui::Id::unique(("dimension_name", idx)),
+                                            &current_name,
+                                            55.0,
+                                            "name",
+                                        ) && self.bind_by_name(idx, &typed).is_ok()
                                         {
                                             re_solve_needed = true;
                                         }
@@ -1875,6 +1867,36 @@ fn click_routes_to_sketch(mode: Mode) -> bool {
 }
 
 /// Title of the right properties panel (formerly the Dimensions window).
+/// A single-line text box whose in-progress text lives in egui's widget
+/// state: a buffer rebuilt from `current` every frame would eat every
+/// keystroke (egui stores the text in the caller's `&mut String`).
+/// Returns the final text when the box commits — focus loss with a
+/// changed value.
+fn retained_text_box(
+    ui: &mut egui::Ui,
+    key: egui::Id,
+    current: &str,
+    width: f32,
+    hint: &str,
+) -> Option<String> {
+    let mut buf: String = ui
+        .data_mut(|d| d.get_temp(key).unwrap_or_else(|| current.to_owned()));
+    let resp = ui.add(
+        egui::TextEdit::singleline(&mut buf)
+            .desired_width(width)
+            .hint_text(hint)
+            .id_salt(key),
+    );
+    if resp.changed() {
+        ui.data_mut(|d| d.insert_temp(key, buf.clone()));
+    }
+    let committed = resp.lost_focus() && buf != current;
+    if resp.lost_focus() {
+        ui.data_mut(|d| d.remove::<String>(key));
+    }
+    committed.then_some(buf)
+}
+
 fn properties_panel_title() -> &'static str {
     "Dimensions"
 }
@@ -2217,6 +2239,61 @@ mod tests {
         assert_eq!(app.sketch.points.len(), 2, "loaded part restores the sketch");
         assert_eq!(app.part_name, "bracket");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn typing_into_dimension_name_box_binds_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .build_eframe(|_cc| {
+                let mut app = ViewApp::default();
+                app.enter_sketch();
+                let a = app.sketch.add_point(0.0, 0.0);
+                let b = app.sketch.add_point(50.0, 0.0);
+                let _ = app.sketch.add_line(a, b);
+                app.sketch
+                    .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+                    .unwrap();
+                app.re_solve();
+                app
+            });
+        harness.run();
+        // The name box is the panel's only TextInput (no variables yet).
+        use egui_kittest::kittest::NodeT;
+        let box_center = {
+            let node = harness.root().get_by_role(accesskit::Role::TextInput);
+            let rect = node
+                .accesskit_node()
+                .bounding_box()
+                .expect("name box bounds");
+            egui::Pos2::new(
+                ((rect.x0 + rect.x1) / 2.0) as f32,
+                ((rect.y0 + rect.y1) / 2.0) as f32,
+            )
+        };
+        // Click into the box, type a name, press Enter.
+        harness.hover_at(box_center);
+        harness.drag_at(box_center);
+        harness.step();
+        harness.drop_at(box_center);
+        harness.step();
+        harness.run();
+        for ch in "width".chars() {
+            harness.event(egui::Event::Text(ch.to_string()));
+            harness.run();
+        }
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+
+        let app = harness.state_mut();
+        assert!(
+            app.variables.iter().any(|v| v.name == "width"),
+            "typed name created the variable (got {:?})",
+            app.variables
+        );
+        assert_eq!(app.sketch.dimension_var(0), Some("width"));
     }
 
     #[test]
