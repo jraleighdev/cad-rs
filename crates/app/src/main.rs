@@ -34,6 +34,8 @@ enum Tool {
     Rectangle,
     Polygon,
     Arc,
+    /// One-shot point-to-point dimension: click point, click point.
+    Dimension,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,6 +69,8 @@ struct ViewApp {
     dragging: Option<u32>,
     /// Whether the current pointer press has moved beyond click distance.
     drag_moved: bool,
+    /// In-progress Dimension tool: the first clicked point (None until then).
+    dimension_first: Option<u32>,
     was_primary_down: bool,
     /// Whether the current primary drag started inside the viewport —
     /// drags that started on panels (resize handles, tree rows) must not
@@ -111,6 +115,7 @@ impl Default for ViewApp {
             mode: Mode::default(),
             tool: Tool::default(),
             sketch: model::Sketch::default(),
+            dimension_first: None,
             variables: Vec::new(),
             status_hint: None,
             // First-frame overlay upload: the sketch_dirty gate in ui()
@@ -358,8 +363,25 @@ impl ViewApp {
                         }
                     }
                 }
+                Tool::Dimension => {}
                 Tool::None => {}
             }
+        }
+
+        // Dimension rubber band: from the captured point to the point
+        // under the cursor (the same snap that will capture the click).
+        if self.tool == Tool::Dimension
+            && let (Some((cu, cv)), Some(a)) = (cursor, self.dimension_first)
+        {
+            let (au, av) = self.sketch.point_pos(a);
+            let wa = self.sketch.plane.to_world(au, av);
+            let end = self
+                .nearby_point((cu, cv), &[])
+                .map(|p| self.sketch.point_pos(p))
+                .unwrap_or((cu, cv));
+            let wb = self.sketch.plane.to_world(end.0, end.1);
+            segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+            segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
         }
 
         OverlayGeometry {
@@ -497,6 +519,7 @@ impl ViewApp {
         self.arc_stage = 0;
         self.arc_start = None;
         self.arc_base = (0, 0);
+        self.dimension_first = None;
     }
 
     fn cancel_tool(&mut self) {
@@ -540,6 +563,7 @@ impl ViewApp {
         self.arc_start = None;
         self.arc_base = (0, 0);
         self.sketch_last_point = None;
+        self.dimension_first = None;
         self.selected.clear();
         self.hover = None;
         self.box_select = None;
@@ -727,6 +751,27 @@ impl ViewApp {
                     self.re_solve();
                 }
             },
+            Tool::Dimension => {
+                // No point creation: the tool dimensions existing points
+                // only, exactly the ones the hover highlight shows.
+                match (self.dimension_first, self.nearby_point(pos, &[])) {
+                    (None, Some(a)) => self.dimension_first = Some(a),
+                    (Some(_), Some(b)) if Some(b) == self.dimension_first => {
+                        self.status_hint = Some("same point twice — pick a second point".to_string());
+                    }
+                    (Some(a), Some(b)) => {
+                        self.add_distance_dimension(a, b);
+                        // One-shot: a completed dimension disarms.
+                        self.arm_tool(Tool::None);
+                    }
+                    (None, None) => {
+                        self.status_hint = Some("click on a point to start the dimension".to_string());
+                    }
+                    (Some(_), None) => {
+                        self.status_hint = Some("click on a second point to finish the dimension".to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -861,11 +906,30 @@ impl ViewApp {
         Ok(())
     }
 
+    /// Add a point-to-point Distance dimension at the current measured
+    /// size and re-solve. Shared by the Dimension tool and the panel's
+    /// two-point selection paths.
+    fn add_distance_dimension(&mut self, a: u32, b: u32) {
+        let (ax, ay) = self.sketch.point_pos(a);
+        let (bx, by) = self.sketch.point_pos(b);
+        let value = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+        let _ = self.sketch.add_constraint(model::SketchConstraint::Distance {
+            a,
+            b,
+            value,
+            var: None,
+        });
+        self.re_solve();
+        // Set after re_solve: the solve clears the hint.
+        self.status_hint = Some(format!("Distance added: {value:.1}"));
+    }
+
     /// Blank part: fresh sketch, no file path, back to "Untitled".
     fn new_part(&mut self) {
         self.sketch = model::Sketch::new();
         self.tool = Tool::None;
         self.sketch_last_point = None;
+        self.dimension_first = None;
         self.selected.clear();
         self.hover = None;
         self.box_select = None;
@@ -1200,9 +1264,20 @@ impl ViewApp {
                 _ => None,
             })
             .nth(1);
-        // Two selected points: offer Coincident (merges them on solve).
+        // Two selected points: offer Coincident (merges them on solve) and
+        // Distance at the current measured size.
         if let [Selection::Point(a), Selection::Point(b)] = self.selected[..] {
-            return vec![model::SketchConstraint::Coincident { a, b }];
+            let (au, av) = self.sketch.point_pos(a);
+            let (bu, bv) = self.sketch.point_pos(b);
+            return vec![
+                model::SketchConstraint::Coincident { a, b },
+                model::SketchConstraint::Distance {
+                    a,
+                    b,
+                    value: ((bu - au).powi(2) + (bv - av).powi(2)).sqrt(),
+                    var: None,
+                },
+            ];
         }
         // A selected arc: offer Diameter at its current size.
         if let [Selection::Arc(id)] = self.selected[..] {
@@ -1253,6 +1328,11 @@ impl ViewApp {
 
     /// Add a dimension to the current selection at its current size.
     fn add_dimension_to_selection(&mut self) {
+        // Two selected points: point-to-point Distance via the shared helper.
+        if let [Selection::Point(a), Selection::Point(b)] = self.selected[..] {
+            self.add_distance_dimension(a, b);
+            return;
+        }
         let Some(sel) = self.selected.first().copied() else {
             return;
         };
@@ -1322,12 +1402,13 @@ impl ViewApp {
     /// Sketch menu actions — identical to the toolbar buttons.
     fn sketch_menu_action(&mut self, item: &str) {
         match item {
-            "Line" | "Circle" | "Rectangle" | "Polygon" | "Arc" => {
+            "Line" | "Circle" | "Rectangle" | "Polygon" | "Arc" | "Dimension" => {
                 self.arm_tool(match item {
                     "Line" => Tool::Line,
                     "Circle" => Tool::Circle,
                     "Rectangle" => Tool::Rectangle,
                     "Polygon" => Tool::Polygon,
+                    "Dimension" => Tool::Dimension,
                     _ => Tool::Arc,
                 });
             }
@@ -1475,6 +1556,11 @@ impl ViewApp {
                 if ui.add(arc_btn).clicked() {
                     self.arm_tool(Tool::Arc);
                 }
+                let dim_btn =
+                    egui::Button::new("Dimension").selected(self.tool == Tool::Dimension);
+                if ui.add(dim_btn).clicked() {
+                    self.arm_tool(Tool::Dimension);
+                }
                 ui.separator();
                 ui.label("plane");
                 for (label, plane) in [
@@ -1502,6 +1588,7 @@ impl ViewApp {
             let text = self
                 .status_hint
                 .clone()
+                .or_else(|| tool_armed_hint(self.tool).map(str::to_string))
                 .unwrap_or_else(|| status_text(self.last_status));
             if !text.is_empty() {
                 ui.separator();
@@ -1726,6 +1813,7 @@ impl ViewApp {
                                         model::SketchConstraint::Coincident { .. } => {
                                             "coincid".to_string()
                                         }
+                                        model::SketchConstraint::Distance { .. } => "dist".to_string(),
                                         model::SketchConstraint::Diameter { .. } => "⌀".to_string(),
                                         _ => continue,
                                     };
@@ -1811,6 +1899,15 @@ fn plane_geometry() -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
 
 /// Compact solver status for the toolbar: empty until the first edit.
 /// ASCII markers only — the kittest font set has no ✓/⚠ glyphs.
+/// What an armed tool wants the user to do next, shown in the status
+/// line until the tool disarms (or a transient status_hint takes over).
+fn tool_armed_hint(tool: Tool) -> Option<&'static str> {
+    match tool {
+        Tool::Dimension => Some("click two points to dimension"),
+        _ => None,
+    }
+}
+
 fn status_text(status: Option<model::SolveStatus>) -> String {
     match status {
         None => String::new(),
@@ -1919,6 +2016,7 @@ fn sketch_menu_items() -> Vec<&'static str> {
         "Rectangle",
         "Polygon",
         "Arc",
+        "Dimension",
         "Clear sketch",
     ]
 }
@@ -1928,7 +2026,7 @@ fn sketch_menu_items() -> Vec<&'static str> {
 #[cfg(test)] // the toolbar's `if self.mode == Sketch` guard is the runtime side
 fn toolbar_tools(mode: Mode) -> Vec<&'static str> {
     match mode {
-        Mode::Sketch => vec!["Line", "Circle", "Rect", "Poly", "Arc", "Clear"],
+        Mode::Sketch => vec!["Line", "Circle", "Rect", "Poly", "Arc", "Dimension", "Clear"],
         Mode::Orbit => vec![],
     }
 }
@@ -2882,6 +2980,7 @@ mod tests {
                 "Rectangle",
                 "Polygon",
                 "Arc",
+                "Dimension",
                 "Clear sketch"
             ]
         );
@@ -3165,7 +3264,7 @@ mod tests {
         // Sketch mode: tool buttons offered.
         assert_eq!(
             toolbar_tools(app.mode),
-            vec!["Line", "Circle", "Rect", "Poly", "Arc", "Clear"]
+            vec!["Line", "Circle", "Rect", "Poly", "Arc", "Dimension", "Clear"]
         );
         // Orbit (3D) mode: no sketch tools.
         app.mode = Mode::Orbit;
@@ -3860,6 +3959,142 @@ mod tests {
         app.cancel_tool();
         assert_eq!(app.tool, Tool::None);
         assert_eq!(app.sketch_last_point, None);
+    }
+
+    #[test]
+    fn dimension_tool_adds_cross_entity_distance() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l1 = app.sketch.add_line(a, b);
+        let (au, av) = app.sketch.point_pos(a);
+        let _ = (au, av);
+        let c = app.sketch.add_point(110.0, 40.0);
+        let _circ = app.sketch.add_circle(c, 12.0);
+
+        app.arm_tool(Tool::Dimension);
+        app.sketch_click((31.0, 31.0)); // near a
+        app.sketch_click((109.0, 40.0)); // near the circle's center
+        let dists: Vec<&model::SketchConstraint> = app
+            .sketch
+            .constraints
+            .iter()
+            .filter(|c| matches!(c, model::SketchConstraint::Distance { .. }))
+            .collect();
+        assert_eq!(dists.len(), 1, "exactly one Distance was added");
+        let model::SketchConstraint::Distance { a: pa, b: pb, value, var } = dists[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            (*pa, *pb),
+            (a, c),
+            "the dimension connects the clicked points, cross-entity"
+        );
+        let expected: f64 = ((110.0f64 - 30.0).powi(2) + (40.0f64 - 30.0).powi(2)).sqrt();
+        assert!((value - expected).abs() < 1e-9, "measured at creation");
+        assert_eq!(var, &None, "new dimension starts unbound");
+        assert_eq!(app.tool, Tool::None, "one-shot: disarms after completing");
+    }
+
+    #[test]
+    fn dimension_tool_reaches_the_origin() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        let origin = app.sketch.origin_point();
+
+        app.arm_tool(Tool::Dimension);
+        app.sketch_click((0.5, 0.5)); // the origin
+        app.sketch_click((31.0, 31.0)); // near a
+        assert!(
+            app.sketch.constraints.iter().any(|c| matches!(
+                c,
+                model::SketchConstraint::Distance { a: pa, b: pb, .. }
+                    if (*pa == origin && *pb == a) || (*pa == a && *pb == origin)
+            )),
+            "the origin is a dimensionable point like any other"
+        );
+    }
+
+    #[test]
+    fn two_point_selection_offers_and_adds_distance() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.selected = vec![Selection::Point(a), Selection::Point(b)];
+
+        let offers = app.constraints_for_selection();
+        assert!(
+            offers.iter().any(|c| matches!(c, model::SketchConstraint::Coincident { a: x, b: y } if *x == a && *y == b)),
+            "Coincident offer survives"
+        );
+        assert!(
+            offers.iter().any(|c| matches!(c, model::SketchConstraint::Distance { .. })),
+            "Distance is offered for two points"
+        );
+
+        app.add_dimension_to_selection();
+        assert!(
+            app.sketch.constraints.iter().any(
+                |c| matches!(c, model::SketchConstraint::Distance { a: pa, b: pb, value, .. }
+                    if (*pa == a && *pb == b) && (value - 50.0).abs() < 1e-9)
+            ),
+            "Add Dimension on a two-point selection adds the measured Distance"
+        );
+        assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
+    }
+
+    #[test]
+    fn dimension_tool_same_point_twice_ignored() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+
+        app.arm_tool(Tool::Dimension);
+        app.sketch_click((31.0, 31.0));
+        app.sketch_click((32.0, 30.0)); // same point again
+        assert!(
+            !app.sketch.constraints.iter().any(|c| matches!(c, model::SketchConstraint::Distance { .. })),
+            "no dimension from one point to itself"
+        );
+        assert_eq!(app.tool, Tool::Dimension, "still armed");
+        assert!(app.status_hint.is_some(), "the user is told why");
+    }
+
+    #[test]
+    fn dimension_tool_empty_space_and_escape() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+
+        app.arm_tool(Tool::Dimension);
+        app.sketch_click((200.0, 200.0)); // far from every point
+        assert!(
+            !app.sketch.constraints.iter().any(|c| matches!(c, model::SketchConstraint::Distance { .. })),
+            "empty space adds nothing"
+        );
+        assert_eq!(app.tool, Tool::Dimension, "stays armed");
+        assert!(app.status_hint.is_some(), "hint: click on a point");
+
+        app.sketch_click((31.0, 31.0)); // a valid first click
+        app.cancel_tool(); // Escape
+        assert_eq!(app.tool, Tool::None, "Escape disarms");
+        assert_eq!(app.dimension_first, None, "the capture is cleared");
+    }
+
+    #[test]
+    fn dimension_toolbar_and_menu_entries() {
+        assert!(toolbar_tools(Mode::Sketch).contains(&"Dimension"));
+        assert!(sketch_menu_items().contains(&"Dimension"));
     }
 
     #[test]
