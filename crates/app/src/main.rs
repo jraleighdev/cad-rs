@@ -95,6 +95,9 @@ struct ViewApp {
     /// The part's named variables (the panel table); saved into the part
     /// file and kept on load.
     variables: Vec<model::Variable>,
+    /// Transient user-facing hint (a refusal message); cleared by the
+    /// next solve.
+    status_hint: Option<String>,
 }
 
 impl Default for ViewApp {
@@ -109,6 +112,7 @@ impl Default for ViewApp {
             tool: Tool::default(),
             sketch: model::Sketch::default(),
             variables: Vec::new(),
+            status_hint: None,
             // First-frame overlay upload: the sketch_dirty gate in ui()
             // must pass at startup so the origin marker draws immediately.
             sketch_dirty: true,
@@ -728,6 +732,7 @@ impl ViewApp {
 
     fn re_solve(&mut self) {
         self.last_status = Some(self.sketch.solve());
+        self.status_hint = None;
         self.sketch_dirty = true;
         self.part_dirty = true;
     }
@@ -795,6 +800,43 @@ impl ViewApp {
         }
         self.part_dirty = true;
         unbound
+    }
+
+    /// Type into a dimension's name box: a name binds (creating the
+    /// variable at the dimension's value on first use; an existing name
+    /// adopts its value), a number instantly unbinds and sets a plain
+    /// value, blank is refused with a status hint.
+    fn bind_by_name(&mut self, idx: u32, typed: &str) -> Result<(), String> {
+        let typed = typed.trim();
+        if typed.is_empty() {
+            self.status_hint = Some("name cannot be empty".to_string());
+            return Err("variable name cannot be empty".to_string());
+        }
+        // A plain number: unbind and set a fixed value.
+        if let Ok(number) = typed.parse::<f64>() {
+            let _ = self.sketch.bind_dimension(idx, None);
+            let _ = self.sketch.set_dimension(idx, number.max(0.01));
+            self.re_solve();
+            return Ok(());
+        }
+        // A name: create at the dimension's value, or adopt the existing
+        // variable's value.
+        let current = match self.sketch.constraints.get(idx as usize) {
+            Some(model::SketchConstraint::Distance { value, .. })
+            | Some(model::SketchConstraint::Diameter { value, .. }) => *value,
+            _ => return Err("not a dimension".to_string()),
+        };
+        if let Some(v) = self.variables.iter().find(|v| v.name == typed) {
+            let _ = self.sketch.set_dimension(idx, v.value);
+        } else {
+            self.variables.push(model::Variable {
+                name: typed.to_string(),
+                value: current,
+            });
+        }
+        let _ = self.sketch.bind_dimension(idx, Some(typed.to_string()));
+        self.re_solve();
+        Ok(())
     }
 
     /// Blank part: fresh sketch, no file path, back to "Untitled".
@@ -1435,7 +1477,10 @@ impl ViewApp {
                 }
             }
             // Solve status: always visible, regardless of mode.
-            let text = status_text(self.last_status);
+            let text = self
+                .status_hint
+                .clone()
+                .unwrap_or_else(|| status_text(self.last_status));
             if !text.is_empty() {
                 ui.separator();
                 let warn = text.starts_with('!');
@@ -1486,13 +1531,10 @@ impl ViewApp {
                                 .count();
                             ui.horizontal(|ui| {
                                 let mut name_buf = row.name.clone();
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut name_buf)
-                                            .desired_width(70.0),
-                                    )
-                                    .changed()
-                                {
+                                let name_edit = ui.add(
+                                    egui::TextEdit::singleline(&mut name_buf).desired_width(70.0),
+                                );
+                                if name_edit.lost_focus() && name_buf != row.name {
                                     renames.push((row.name.clone(), name_buf));
                                 }
                                 let mut val = row.value;
@@ -1523,6 +1565,25 @@ impl ViewApp {
                                 match *c {
                                     model::SketchConstraint::Distance { value, .. } => {
                                         ui.label(format!("{mark}dist"));
+                                        // Name box: the bound variable's name, or
+                                        // the "value" hint when unbound. Commit on
+                                        // focus loss — per-keystroke binds would
+                                        // create a variable per keystroke.
+                                        let mut name_buf = self
+                                            .sketch
+                                            .dimension_var(idx)
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        let name_edit = ui.add(
+                                            egui::TextEdit::singleline(&mut name_buf)
+                                                .desired_width(55.0)
+                                                .hint_text("value"),
+                                        );
+                                        if name_edit.lost_focus()
+                                            && self.bind_by_name(idx, &name_buf).is_ok()
+                                        {
+                                            re_solve_needed = true;
+                                        }
                                         let mut v = value.max(0.01);
                                         if ui
                                             .add(
@@ -1532,12 +1593,37 @@ impl ViewApp {
                                             )
                                             .changed()
                                         {
-                                            let _ = self.sketch.set_dimension(idx, v);
+                                            // A bound dimension's number drives
+                                            // the variable (and its siblings).
+                                            let bound = self
+                                                .sketch
+                                                .dimension_var(idx)
+                                                .map(str::to_string);
+                                            if let Some(name) = bound {
+                                                self.apply_variable(&name, v);
+                                            } else {
+                                                let _ = self.sketch.set_dimension(idx, v);
+                                            }
                                             re_solve_needed = true;
                                         }
                                     }
                                     model::SketchConstraint::Diameter { value, .. } => {
                                         ui.label(format!("{mark}⌀"));
+                                        let mut name_buf = self
+                                            .sketch
+                                            .dimension_var(idx)
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        let name_edit = ui.add(
+                                            egui::TextEdit::singleline(&mut name_buf)
+                                                .desired_width(55.0)
+                                                .hint_text("value"),
+                                        );
+                                        if name_edit.lost_focus()
+                                            && self.bind_by_name(idx, &name_buf).is_ok()
+                                        {
+                                            re_solve_needed = true;
+                                        }
                                         let mut v = value.max(0.01);
                                         if ui
                                             .add(
@@ -1547,7 +1633,15 @@ impl ViewApp {
                                             )
                                             .changed()
                                         {
-                                            let _ = self.sketch.set_dimension(idx, v);
+                                            let bound = self
+                                                .sketch
+                                                .dimension_var(idx)
+                                                .map(str::to_string);
+                                            if let Some(name) = bound {
+                                                self.apply_variable(&name, v);
+                                            } else {
+                                                let _ = self.sketch.set_dimension(idx, v);
+                                            }
                                             re_solve_needed = true;
                                         }
                                     }
@@ -2286,6 +2380,125 @@ mod tests {
         // Blank part wipes it.
         app.new_part();
         assert!(app.variables.is_empty(), "Blank part wipes variables");
+    }
+
+    #[test]
+    fn typing_name_creates_and_binds() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        // Typing a new name creates the variable at the dimension's current value.
+        assert!(app.bind_by_name(idx, "width").is_ok());
+        assert_eq!(app.sketch.dimension_var(idx), Some("width"));
+        assert_eq!(app.variables.len(), 1);
+        assert_eq!(app.variables[0].name, "width");
+        assert_eq!(app.variables[0].value, 30.0, "created at the dim's value");
+    }
+
+    #[test]
+    fn typing_existing_name_binds_and_applies_its_value() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 10.0, var: None })
+            .unwrap();
+        app.variables.push(model::Variable {
+            name: "width".to_string(),
+            value: 40.0,
+        });
+        // Binding to an existing variable adopts its value.
+        assert!(app.bind_by_name(idx, "width").is_ok());
+        assert_eq!(app.sketch.dimension_var(idx), Some("width"));
+        let model::SketchConstraint::Distance { value, .. } = &app.sketch.constraints[0] else {
+            unreachable!()
+        };
+        assert_eq!(*value, 40.0, "dimension follows the variable's value");
+        assert_eq!(app.variables.len(), 1, "no duplicate row");
+    }
+
+    #[test]
+    fn typing_number_unbinds_and_sets() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
+        assert!(app.bind_by_name(idx, "55").is_ok());
+        assert_eq!(app.sketch.dimension_var(idx), None, "a number unbinds");
+        let model::SketchConstraint::Distance { value, .. } = &app.sketch.constraints[0] else {
+            unreachable!()
+        };
+        assert_eq!(*value, 55.0);
+    }
+
+    #[test]
+    fn typing_blank_refused() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        assert!(app.bind_by_name(idx, "   ").is_err());
+        assert_eq!(app.sketch.dimension_var(idx), None, "tag unchanged");
+        assert!(app.variables.is_empty(), "table unchanged");
+        assert!(
+            app.status_hint.is_some(),
+            "status hint explains the refusal"
+        );
+    }
+
+    #[test]
+    fn editing_bound_dimension_updates_variable_and_siblings() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let c = app.sketch.add_point(80.0, 0.0);
+        let d = app.sketch.add_point(130.0, 0.0);
+        let _ = app.sketch.add_line(c, d);
+        let i1 = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 40.0, var: None })
+            .unwrap();
+        let i2 = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a: c, b: d, value: 40.0, var: None })
+            .unwrap();
+        app.sketch.bind_dimension(i1, Some("width".to_string())).unwrap();
+        app.sketch.bind_dimension(i2, Some("width".to_string())).unwrap();
+        app.variables.push(model::Variable {
+            name: "width".to_string(),
+            value: 40.0,
+        });
+
+        // One user action: edit one bound dimension's number.
+        app.apply_variable("width", 25.0);
+        assert_eq!(app.variables[0].value, 25.0, "variable follows");
+        let model::SketchConstraint::Distance { value: v2, .. } = &app.sketch.constraints[1] else {
+            unreachable!()
+        };
+        assert_eq!(*v2, 25.0, "sibling bound dimension follows");
+        assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
     }
 
     #[test]
