@@ -88,6 +88,7 @@ const C_ANGLE: i32 = 100024;
 const C_PARALLEL: i32 = 100025;
 const C_PERPENDICULAR: i32 = 100026;
 const C_EQUAL_LENGTH_LINES: i32 = 100008;
+const C_AT_MIDPOINT: i32 = 100018;
 const C_CURVE_CURVE_TANGENT: i32 = 100032;
 
 unsafe extern "C" {
@@ -275,6 +276,20 @@ impl System {
 
     /// Horizontal/Vertical: `line`'s endpoints level in v (resp. u) within
     /// the workplane.
+    /// Midpoint of a workplane line (`pt_a` = the constrained point,
+    /// `entity_a` = the line — `Slvs_Midpoint`'s field layout).
+    pub fn add_constraint_at_midpoint(&mut self, h: u32, workplane: u32, point: u32, line: u32) {
+        self.constraints.push(SlvsConstraint {
+            h,
+            group: 1,
+            kind: C_AT_MIDPOINT,
+            wrkpl: workplane,
+            pt_a: point,
+            entity_a: line,
+            ..Default::default()
+        });
+    }
+
     pub fn add_constraint_horizontal(&mut self, h: u32, workplane: u32, line: u32) {
         self.constraints.push(SlvsConstraint {
             h,
