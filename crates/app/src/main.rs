@@ -1,4 +1,5 @@
 mod camera;
+mod settings;
 mod theme;
 mod viewport;
 

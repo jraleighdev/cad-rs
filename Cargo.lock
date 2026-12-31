@@ -204,6 +204,8 @@ dependencies = [
  "kernel",
  "model",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
