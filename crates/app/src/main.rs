@@ -923,8 +923,20 @@ impl ViewApp {
     }
 
     fn re_solve(&mut self) {
-        self.last_status = Some(self.sketch.solve());
-        self.status_hint = None;
+        let status = self.sketch.solve();
+        self.last_status = Some(status);
+        // A failed solve is explained, not just "! inconsistent": the
+        // user needs to know their edit broke the sketch and which
+        // constraint (⚠-marked in the panel) is at fault.
+        self.status_hint = match self.last_status {
+            Some(model::SolveStatus::SolvedOk { .. })
+            | Some(model::SolveStatus::RedundantOk) => None,
+            _ => Some(
+                "that value breaks the sketch — the ⚠-marked constraint \
+                 can't be satisfied; the sketch kept its shape"
+                    .to_string(),
+            ),
+        };
         self.sketch_dirty = true;
         self.part_dirty = true;
     }
@@ -5567,6 +5579,77 @@ mod tests {
                     || ((p[0] - 61.5).abs() < 0.6 && (p[1] - 38.0).abs() < 0.6)
             }),
             "the circle's arrow barbs trail inside: {dims:?}"
+        );
+    }
+
+    #[test]
+    fn failed_solve_keeps_the_sketch_and_explains() {
+        // Reported: adding a diameter to an arc deformed the whole sketch,
+        // and a no-convergence lost constraints. Whatever the solver does
+        // on failure, the sketch must keep every constraint, point, and
+        // its pre-failure shape — and say what went wrong.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let p1 = app.sketch.add_point(0.0, 0.0);
+        let p2 = app.sketch.add_point(20.0, 0.0);
+        let p3 = app.sketch.add_point(20.0, 20.0);
+        let p4 = app.sketch.add_point(0.0, 20.0);
+        let origin = app.sketch.origin_point();
+        let bottom = app.sketch.add_line(p1, p2);
+        let right = app.sketch.add_line(p2, p3);
+        let top = app.sketch.add_line(p3, p4);
+        let left = app.sketch.add_line(p4, p1);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Coincident { a: p1, b: origin })
+            .unwrap();
+        app.sketch
+            .add_constraint(model::SketchConstraint::Horizontal { line: bottom })
+            .unwrap();
+        app.sketch
+            .add_constraint(model::SketchConstraint::Vertical { line: right })
+            .unwrap();
+        app.sketch
+            .add_constraint(model::SketchConstraint::Horizontal { line: top })
+            .unwrap();
+        app.sketch
+            .add_constraint(model::SketchConstraint::Vertical { line: left })
+            .unwrap();
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance { a: p1, b: p2, value: 20.0, var: None, offset: 0.0 })
+            .unwrap();
+        let center_p = app.sketch.add_point(10.0, 20.0);
+        let arc = app.sketch.add_arc(center_p, p4, p3);
+        app.re_solve();
+
+        // Add the arc's diameter at the measured size (the reported flow).
+        app.selected = vec![Selection::Arc(arc)];
+        app.add_dimension_to_selection();
+        app.re_solve();
+        let dia_idx = (app.sketch.constraints.len() - 1) as u32;
+        assert!(
+            matches!(app.sketch.constraints[dia_idx as usize], model::SketchConstraint::Diameter { .. }),
+            "the dimension under test is the arc's diameter"
+        );
+
+        // A value the rest of the sketch cannot satisfy.
+        let _ = app.sketch.set_dimension(dia_idx, 10.0);
+        app.re_solve();
+
+        // Nothing lost, nothing moved.
+                assert_eq!(app.sketch.constraints.len(), 7, "no constraint is lost");
+        assert_eq!(app.sketch.point_pos(p1), (0.0, 0.0), "geometry intact");
+        assert_eq!(app.sketch.point_pos(p2), (20.0, 0.0), "geometry intact");
+        assert_eq!(app.sketch.point_pos(p3), (20.0, 20.0), "geometry intact");
+        assert_eq!(
+            app.sketch.failed_constraints,
+            vec![6],
+            "the conflicting constraint is marked for the panel"
+        );
+        // The failure is explained, not just "! inconsistent".
+        assert!(
+            app.status_hint.is_some(),
+            "the status explains what broke: {:?}",
+            app.status_hint
         );
     }
 

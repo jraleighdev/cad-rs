@@ -683,9 +683,16 @@ impl Sketch {
         }
 
         let status = sys.solve(1);
-        // Read solved values back for every param we handed over.
-        for h in self.params.keys().copied().collect::<Vec<_>>() {
-            self.params.insert(h, sys.param_value(h));
+        // Write back only on success: a failed solve must not deform the
+        // sketch — the pre-solve state stands and the failure is reported
+        // (defense against partial solver writes on no-convergence).
+        if matches!(
+            status,
+            SolveStatus::SolvedOk { .. } | SolveStatus::RedundantOk
+        ) {
+            for h in self.params.keys().copied().collect::<Vec<_>>() {
+                self.params.insert(h, sys.param_value(h));
+            }
         }
         // Solver handles are 1000 + constraint index.
         self.failed_constraints = sys

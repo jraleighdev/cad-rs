@@ -164,6 +164,39 @@ fn dimension_offset_serde_defaults_and_roundtrips() {
 }
 
 #[test]
+fn failed_solve_keeps_params() {
+    // A solve that cannot be satisfied (Distance 40 between the arc's
+    // ends vs. a ⌀10 on the arc) must not mutate the sketch: the
+    // pre-solve state stands and the failure is reported.
+    let mut sk = Sketch::on_plane(Plane::XY);
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(40.0, 0.0);
+    let _ = sk.add_line(a, b);
+    let c = sk.add_point(20.0, 0.0);
+    let arc = sk.add_arc(c, a, b);
+    let _ = sk.add_constraint(SketchConstraint::Distance {
+        a,
+        b,
+        value: 40.0,
+        var: None,
+        offset: 0.0,
+    });
+    let _ = sk.add_constraint(SketchConstraint::Diameter {
+        circle: arc,
+        value: 10.0,
+        var: None,
+        angle: 0.0,
+    });
+    let params_before = sk.params.clone();
+    let status = sk.solve();
+    assert!(
+        matches!(status, model::SolveStatus::Inconsistent),
+        "the system is over-constrained: {status:?}"
+    );
+    assert_eq!(sk.params, params_before, "a failed solve mutates nothing");
+}
+
+#[test]
 fn set_dimension_offset_sets_only_the_offset() {
     let mut sk = Sketch::on_plane(Plane::XY);
     let a = sk.add_point(30.0, 30.0);
