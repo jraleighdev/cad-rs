@@ -200,6 +200,30 @@ impl ViewApp {
     fn sketch_segments(&self, cursor: Option<(f64, f64)>) -> OverlayGeometry {
         let mut segs = Vec::new();
         let mut highlighted: Vec<[f32; 3]> = Vec::new();
+        let mut dimensions: Vec<[f32; 3]> = Vec::new();
+
+        // Dimension connectors: what each dimension measures, drawn on top.
+        for c in &self.sketch.constraints {
+            match *c {
+                model::SketchConstraint::Distance { a, b, .. } => {
+                    let (au, av) = self.sketch.point_pos(a);
+                    let (bu, bv) = self.sketch.point_pos(b);
+                    let wa = self.sketch.plane.to_world(au, av);
+                    let wb = self.sketch.plane.to_world(bu, bv);
+                    dimensions.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                    dimensions.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                }
+                model::SketchConstraint::Diameter { circle, .. } => {
+                    // Radius line along +u: center to the circle's edge.
+                    let ((cu, cv), r) = self.sketch.circle_center_radius(circle);
+                    let wc = self.sketch.plane.to_world(cu, cv);
+                    let we = self.sketch.plane.to_world(cu + r, cv);
+                    dimensions.push([wc[0] as f32, wc[1] as f32, wc[2] as f32]);
+                    dimensions.push([we[0] as f32, we[1] as f32, we[2] as f32]);
+                }
+                _ => {}
+            }
+        }
 
         // Point markers: a circle-with-dot per sketch point, so a placed
         // but unconnected point is visible; selected points highlight.
@@ -387,6 +411,7 @@ impl ViewApp {
         OverlayGeometry {
             normal: segs,
             highlighted,
+            dimensions,
         }
     }
 
@@ -1385,6 +1410,64 @@ impl ViewApp {
         self.re_solve();
     }
 
+    /// Label text and world anchor per dimension, for the in-canvas
+    /// labels drawn over the viewport.
+    fn dimension_labels(&self) -> Vec<(String, [f64; 3])> {
+        let mut labels = Vec::new();
+        for c in &self.sketch.constraints {
+            match *c {
+                model::SketchConstraint::Distance { a, b, value, .. } => {
+                    let (au, av) = self.sketch.point_pos(a);
+                    let (bu, bv) = self.sketch.point_pos(b);
+                    let wa = self.sketch.plane.to_world(au, av);
+                    let wb = self.sketch.plane.to_world(bu, bv);
+                    labels.push((
+                        format!("{value:.1}"),
+                        [
+                            (wa[0] + wb[0]) / 2.0,
+                            (wa[1] + wb[1]) / 2.0,
+                            (wa[2] + wb[2]) / 2.0,
+                        ],
+                    ));
+                }
+                model::SketchConstraint::Diameter { circle, value, .. } => {
+                    let ((cu, cv), r) = self.sketch.circle_center_radius(circle);
+                    let wc = self.sketch.plane.to_world(cu, cv);
+                    let we = self.sketch.plane.to_world(cu + r, cv);
+                    labels.push((
+                        format!("⌀{value:.1}"),
+                        [
+                            (wc[0] + we[0]) / 2.0,
+                            (wc[1] + we[1]) / 2.0,
+                            (wc[2] + we[2]) / 2.0,
+                        ],
+                    ));
+                }
+                _ => {}
+            }
+        }
+        labels
+    }
+
+    /// World → viewport pixel. `None` when the point is behind the camera.
+    fn project_to_screen(&self, rect: egui::Rect, world: [f64; 3]) -> Option<egui::Pos2> {
+        let view_proj = self.camera.projection(rect.aspect_ratio()) * self.camera.view();
+        let clip = view_proj * glam::Vec4::new(
+            world[0] as f32,
+            world[1] as f32,
+            world[2] as f32,
+            1.0,
+        );
+        if clip.w <= 0.0 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        Some(egui::Pos2::new(
+            rect.left() + (ndc.x + 1.0) / 2.0 * rect.width(),
+            rect.top() + (1.0 - ndc.y) / 2.0 * rect.height(),
+        ))
+    }
+
     fn export_stl_dialog(&self) {
         let Some(path) = rfd::FileDialog::new()
             .set_file_name("part.stl")
@@ -1866,6 +1949,9 @@ impl ViewApp {
 struct OverlayGeometry {
     normal: Vec<[f32; 3]>,
     highlighted: Vec<[f32; 3]>,
+    /// Dimension connectors (Distance/Diameter), drawn on top in their
+    /// own color.
+    dimensions: Vec<[f32; 3]>,
 }
 
 /// The three origin planes as render geometry: (fill triangles, edge
@@ -2279,6 +2365,7 @@ impl eframe::App for ViewApp {
         if self.sketch_dirty || (self.tool != Tool::None && self.sketch_last_point.is_some()) {
             let geo = self.sketch_segments(cursor_plane);
             self.viewport.set_sketch(geo.normal, geo.highlighted);
+            self.viewport.set_dimension_overlay(geo.dimensions);
             self.sketch_dirty = false;
         }
 
@@ -2307,6 +2394,21 @@ impl eframe::App for ViewApp {
             self.mode == Mode::Orbit,
             self.show_planes,
         );
+
+        // Dimension value labels, drawn over the viewport after the 3D
+        // callback so they sit on top. Violet matches fs_dimension.
+        const DIMENSION_COLOR: egui::Color32 = egui::Color32::from_rgb(158, 64, 242);
+        for (text, world) in self.dimension_labels() {
+            if let Some(pos) = self.project_to_screen(rect, world) {
+                ui.painter().text(
+                    pos,
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    egui::FontId::proportional(12.0),
+                    DIMENSION_COLOR,
+                );
+            }
+        }
     }
 }
 
@@ -4095,6 +4197,130 @@ mod tests {
     fn dimension_toolbar_and_menu_entries() {
         assert!(toolbar_tools(Mode::Sketch).contains(&"Dimension"));
         assert!(sketch_menu_items().contains(&"Dimension"));
+    }
+
+    #[test]
+    fn distance_dimension_renders_a_connector() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        assert_eq!(dims.len(), 2, "one segment per connector (2 vertices)");
+        // Solved positions: the solver enforces the constraint value, so
+        // the connector spans where the points actually are now.
+        let (ax, ay) = app.sketch.point_pos(a);
+        let (bx, by) = app.sketch.point_pos(b);
+        let wa = app.sketch.plane.to_world(ax, ay);
+        let wb = app.sketch.plane.to_world(bx, by);
+        let got: Vec<[f32; 3]> = dims.iter().map(|p| *p).collect();
+        assert!(
+            got.contains(&[wa[0] as f32, wa[1] as f32, wa[2] as f32])
+                && got.contains(&[wb[0] as f32, wb[1] as f32, wb[2] as f32]),
+            "the connector spans the dimension's solved points: {got:?}"
+        );
+    }
+
+    #[test]
+    fn dimension_connector_follows_solved_geometry() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        app.re_solve();
+        // Edit the dimension: the solver moves the points, the connector
+        // must follow the SOLVED positions.
+        app.sketch.set_dimension(idx, 60.0).unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        let (ax, ay) = app.sketch.point_pos(a);
+        let (bx, by) = app.sketch.point_pos(b);
+        let wa = app.sketch.plane.to_world(ax, ay);
+        let wb = app.sketch.plane.to_world(bx, by);
+        assert!(
+            dims.contains(&[wa[0] as f32, wa[1] as f32, wa[2] as f32])
+                && dims.contains(&[wb[0] as f32, wb[1] as f32, wb[2] as f32]),
+            "connector ends sit at the solved positions: {dims:?} vs ({wa:?},{wb:?})"
+        );
+        let span = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+        assert!((span - 60.0).abs() < 1e-6, "solved to the new value");
+    }
+
+    #[test]
+    fn diameter_render_handles_degenerate_circle() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let _circ = app.sketch.add_circle(c, 0.0); // degenerate
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter { circle: _circ, value: 0.0, var: None })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        assert_eq!(dims.len(), 2);
+        assert!(
+            dims.iter().all(|p| p.iter().all(|v| v.is_finite())),
+            "a zero-radius circle renders finite geometry: {dims:?}"
+        );
+    }
+
+    #[test]
+    fn dimension_labels_list_text_and_anchors() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .unwrap();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let _circ = app.sketch.add_circle(c, 25.0);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter { circle: _circ, value: 50.0, var: None })
+            .unwrap();
+        app.re_solve();
+        let labels = app.dimension_labels();
+        assert!(
+            labels.iter().any(|(t, _)| t == "30.0"),
+            "Distance label text: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|(t, _)| t == "⌀50.0"),
+            "Diameter label text: {labels:?}"
+        );
+        // The Distance label anchors at the connector midpoint.
+        let wa = app.sketch.plane.to_world(30.0, 30.0);
+        let wb = app.sketch.plane.to_world(80.0, 30.0);
+        let mid = [
+            (wa[0] + wb[0]) / 2.0,
+            (wa[1] + wb[1]) / 2.0,
+            (wa[2] + wb[2]) / 2.0,
+        ];
+        assert!(
+            labels.iter().any(|(t, w)| t == "30.0" && w.iter().zip(&mid).all(|(x, y)| (x - y).abs() < 1e-9)),
+            "Distance label sits at the connector midpoint: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn project_to_screen_maps_plane_center_near_rect_center() {
+        let app = ViewApp::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        let center = app
+            .project_to_screen(rect, [0.0, 0.0, 0.0])
+            .expect("the origin is in front of the default camera");
+        assert!(rect.contains(center), "origin projects inside: {center:?}");
     }
 
     #[test]

@@ -83,6 +83,9 @@ pub struct ViewportState {
     hover_pipeline: wgpu::RenderPipeline,
     hover_vb: wgpu::Buffer,
     hover_count: u32,
+    dimension_pipeline: wgpu::RenderPipeline,
+    dimension_vb: wgpu::Buffer,
+    dimension_count: u32,
     plane_pipeline: wgpu::RenderPipeline,
     plane_edge_pipeline: wgpu::RenderPipeline,
     plane_vb: wgpu::Buffer,
@@ -226,6 +229,16 @@ impl ViewportState {
             wgpu::CompareFunction::Always,
         );
 
+        let dimension_pipeline = make_line_pipeline(device,
+            render_state,
+            &shader,
+            &pipeline_layout,
+            depth_format,
+            "dimension pipeline",
+            "fs_dimension",
+            wgpu::CompareFunction::Always,
+        );
+
         // Plane fills: translucent triangles, depth-tested against the solid
         // (no depth write) so a part occludes the planes behind it.
         let plane_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -294,6 +307,7 @@ impl ViewportState {
             sketch_pipeline,
             highlight_pipeline,
             hover_pipeline,
+            dimension_pipeline,
             plane_pipeline,
             plane_edge_pipeline,
             bind_group,
@@ -311,8 +325,10 @@ impl ViewportState {
             plane_edge_count: 0,
             highlight_vb: empty.clone(),
             highlight_count: 0,
-            hover_vb: empty,
+            hover_vb: empty.clone(),
             hover_count: 0,
+            dimension_vb: empty.clone(),
+            dimension_count: 0,
             uploaded_version: 0,
         }
     }
@@ -378,6 +394,15 @@ impl ViewportState {
             usage: wgpu::BufferUsages::VERTEX,
         });
         self.hover_count = segments.len() as u32;
+    }
+
+    fn upload_dimension(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
+        self.dimension_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("dimension vb"),
+            contents: bytemuck::cast_slice(segments),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.dimension_count = segments.len() as u32;
     }
 
     fn upload_planes(&mut self, device: &wgpu::Device, fills: &[[f32; 3]], edges: &[[f32; 3]]) {
@@ -488,6 +513,12 @@ impl CallbackTrait for PaintJob {
             render_pass.set_vertex_buffer(0, state.hover_vb.slice(..));
             render_pass.draw(0..state.hover_count, 0..1);
         }
+        // Dimension connectors draw last: on top of sketch and hover.
+        if state.dimension_count > 0 {
+            render_pass.set_pipeline(&state.dimension_pipeline);
+            render_pass.set_vertex_buffer(0, state.dimension_vb.slice(..));
+            render_pass.draw(0..state.dimension_count, 0..1);
+        }
     }
 }
 
@@ -552,6 +583,11 @@ fn fs_hover(_in: LineOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_dimension(_in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.62, 0.25, 0.95, 1.0); // violet — distinct from sketch/highlight/hover
+}
+
+@fragment
 fn fs_plane(_in: LineOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.82, 0.82, 0.82, 0.5); // translucent fill
 }
@@ -575,6 +611,7 @@ pub struct Viewport {
     pending_sketch: Option<Arc<Vec<[f32; 3]>>>,
     pending_highlight: Option<Arc<Vec<[f32; 3]>>>,
     pending_hover: Option<Arc<Vec<[f32; 3]>>>,
+    pending_dimension: Option<Arc<Vec<[f32; 3]>>>,
     pending_planes: Option<PlanePair>,
     sketch_version: u64,
     /// Whether GPU state has been registered with the egui_wgpu renderer.
@@ -608,6 +645,12 @@ impl Viewport {
     /// Swap in the hover overlay (world-space line-list segments).
     pub fn set_hover(&mut self, segments: Vec<[f32; 3]>) {
         self.pending_hover = Some(Arc::new(segments));
+        self.sketch_version += 1;
+    }
+
+    /// Swap in the dimension overlay (world-space line-list segments).
+    pub fn set_dimension_overlay(&mut self, segments: Vec<[f32; 3]>) {
+        self.pending_dimension = Some(Arc::new(segments));
         self.sketch_version += 1;
     }
 
@@ -670,6 +713,9 @@ impl Viewport {
             }
             if let Some(hv) = self.pending_hover.take() {
                 state.upload_hover(&render_state.device, &hv);
+            }
+            if let Some(dm) = self.pending_dimension.take() {
+                state.upload_dimension(&render_state.device, &dm);
             }
         }
         let view_proj = (camera.projection(rect.aspect_ratio()) * camera.view()).to_cols_array_2d();
