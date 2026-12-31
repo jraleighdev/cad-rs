@@ -72,6 +72,9 @@ struct ViewApp {
     /// View > Show points toggle for the per-point sketch markers
     /// (origin marker always renders); persisted in the settings file.
     pub show_points: bool,
+    /// Where settings save; None ⇒ the default path at save time. Tests
+    /// redirect it so the suite never touches the user's real file.
+    pub settings_save_path: Option<PathBuf>,
     /// One-time upload guard for the constant plane geometry.
     planes_uploaded: bool,    /// Current selection (multi: click-stacking and box-select).
     selected: Vec<Selection>,
@@ -141,6 +144,7 @@ impl Default for ViewApp {
             sketch_last_point: None,
             show_planes: true,
             show_points: true,
+            settings_save_path: None,
             planes_uploaded: false,
             selected: Vec::new(),
             hover: None,
@@ -177,7 +181,11 @@ impl ViewApp {
     /// toggle stands regardless. The path is injectable so tests never
     /// touch the user's real settings file.
     fn save_settings(&self) {
-        self.save_settings_to(Settings::default_path());
+        let path = self
+            .settings_save_path
+            .clone()
+            .or_else(Settings::default_path);
+        self.save_settings_to(path);
     }
 
     fn save_settings_to(&self, path: Option<std::path::PathBuf>) {
@@ -4532,13 +4540,21 @@ mod tests {
     }
 
     // Real menu interaction through the headless eframe harness (GPU),
-    // mirroring the Show planes test.
+    // mirroring the Show planes test. The save path is redirected to a
+    // temp file: the suite must never touch the user's real settings.
     #[test]
     fn view_menu_toggles_show_points_e2e() {
+        let save_path =
+            std::env::temp_dir().join(format!("cadrs-e2e-set-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&save_path);
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(800.0, 600.0))
             .wgpu()
-            .build_eframe(|_cc| ViewApp::default());
+            .build_eframe(move |_cc| {
+                let mut app = ViewApp::default();
+                app.settings_save_path = Some(save_path.clone());
+                app
+            });
         assert!(harness.state().show_points, "starts on");
 
         harness.get_by_label("View").click();
@@ -4546,6 +4562,10 @@ mod tests {
         harness.get_by_label("Show points").click();
         harness.run();
         assert!(!harness.state().show_points, "toggled off");
+        assert!(
+            harness.state().settings_save_path.as_ref().is_some_and(|p| p.exists()),
+            "the toggle wrote the redirected settings file"
+        );
 
         harness.get_by_label("View").click();
         harness.run();
