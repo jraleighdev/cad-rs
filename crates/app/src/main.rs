@@ -587,6 +587,29 @@ impl ViewApp {
 
     /// Point marker: outline circle + a small filled-looking dot at the
     /// center (nested tiny rings read as a disc at any zoom).
+    /// Small outlined triangle centered on `(u, v)` — the midpoint marker
+    /// (distinct from the round point markers).
+    fn push_plane_triangle(
+        segs: &mut Vec<[f32; 3]>,
+        plane: &model::Plane,
+        center: (f64, f64),
+        size: f64,
+    ) {
+        let (cu, cv) = center;
+        let verts = [
+            (cu, cv + size),
+            (cu - size * 0.866, cv - size * 0.5),
+            (cu + size * 0.866, cv - size * 0.5),
+        ];
+        for (i, (u0, v0)) in verts.iter().enumerate() {
+            let (u1, v1) = verts[(i + 1) % 3];
+            let w0 = plane.to_world(*u0, *v0);
+            let w1 = plane.to_world(u1, v1);
+            segs.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+            segs.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
+        }
+    }
+
     fn push_point_marker(
         segs: &mut Vec<[f32; 3]>,
         plane: &model::Plane,
@@ -1443,6 +1466,12 @@ impl ViewApp {
     /// Click-select: same 8 mm radius as the hover preview.
     /// Nearest existing sketch point within the hover radius (8 mm).
     fn nearby_point(&self, pos: (f64, f64), skip: &[u32]) -> Option<u32> {
+        self.nearby_point_dist(pos, skip).map(|(_, id)| id)
+    }
+
+    /// `nearby_point` with the winning distance, for callers that must
+    /// compare candidates across kinds (points vs. line midpoints).
+    fn nearby_point_dist(&self, pos: (f64, f64), skip: &[u32]) -> Option<(f64, u32)> {
         const SNAP: f64 = 8.0; // mm
         let mut best: Option<(f64, u32)> = None;
         for p in &self.sketch.points {
@@ -1464,12 +1493,87 @@ impl ViewApp {
                 best = Some((d, origin));
             }
         }
+        best
+    }
+
+    /// The line whose midpoint would WIN the snap at `pos` (within the
+    /// 8 mm radius and no nearer real point), or None. Drawing-time only;
+    /// the dimension tool and point grabs never see this.
+    fn midpoint_snap_at(&self, pos: (f64, f64)) -> Option<u32> {
+        const SNAP: f64 = 8.0; // mm
+        let mut best: Option<(f64, u32)> = None;
+        for e in &self.sketch.entities {
+            if let model::SketchEntity::Line { id, p1, p2 } = *e {
+                let (ax, ay) = self.sketch.point_pos(p1);
+                let (bx, by) = self.sketch.point_pos(p2);
+                let (mu, mv) = ((ax + bx) / 2.0, (ay + by) / 2.0);
+                let d = ((mu - pos.0).powi(2) + (mv - pos.1).powi(2)).sqrt();
+                if d <= SNAP && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, id));
+                }
+            }
+        }
+        // A real point at equal-or-nearer distance wins the tie.
+        if let Some((pd, _)) = self.nearby_point_dist(pos, &[])
+            && best.is_none_or(|(bd, _)| pd <= bd)
+        {
+            return None;
+        }
         best.map(|(_, id)| id)
+    }
+
+    /// The midpoint to mark under `cursor` while a point-placing tool is
+    /// armed — the same condition that makes it the snap target.
+    fn midpoint_marker(&self, cursor: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        let placing = matches!(
+            self.tool,
+            Tool::Line | Tool::Circle | Tool::Rectangle | Tool::Polygon | Tool::Arc
+        );
+        if !placing {
+            return None;
+        }
+        let pos = cursor?;
+        let line = self.midpoint_snap_at(pos)?;
+        let model::SketchEntity::Line { p1, p2, .. } = self
+            .sketch
+            .entities
+            .iter()
+            .find(|e| e.id() == line)
+            .copied()
+            .unwrap()
+        else {
+            unreachable!("midpoint_snap_at returns a committed line")
+        };
+        let (ax, ay) = self.sketch.point_pos(p1);
+        let (bx, by) = self.sketch.point_pos(p2);
+        Some(((ax + bx) / 2.0, (ay + by) / 2.0))
     }
 
     /// Add a point at `pos`; when it lands within hover distance of an
     /// existing point, place it there and auto-coincident the two.
     fn add_point_snapped(&mut self, pos: (f64, f64), skip: &[u32]) -> u32 {
+        if let Some(line) = self.midpoint_snap_at(pos) {
+            // Midpoints exist only for committed lines, so a shape being
+            // drawn can never midpoint-snap to itself; the skip list
+            // (fresh corners, polygon's last vertex) applies to points.
+            let model::SketchEntity::Line { p1, p2, .. } = self
+                .sketch
+                .entities
+                .iter()
+                .find(|e| e.id() == line)
+                .copied()
+                .unwrap()
+            else {
+                unreachable!("midpoint_snap_at returns a committed line")
+            };
+            let (ax, ay) = self.sketch.point_pos(p1);
+            let (bx, by) = self.sketch.point_pos(p2);
+            let p = self.sketch.add_point((ax + bx) / 2.0, (ay + by) / 2.0);
+            let _ = self
+                .sketch
+                .add_constraint(model::SketchConstraint::Midpoint { point: p, line });
+            return p;
+        }
         let anchor = self.nearby_point(pos, skip);
         let p = self.sketch.add_point(pos.0, pos.1);
         if let Some(anchor) = anchor {
@@ -2383,6 +2487,9 @@ impl ViewApp {
                                     model::SketchConstraint::Tangent { .. } => {
                                         ui.label(format!("{mark}tangent"));
                                     }
+                                    model::SketchConstraint::Midpoint { .. } => {
+                                        ui.label(format!("{mark}midpoint"));
+                                    }
                                 }
                                 if ui.button("X").clicked() {
                                     self.sketch.remove_constraint(idx);
@@ -2879,6 +2986,11 @@ impl eframe::App for ViewApp {
                         Self::push_point_marker(&mut hover_segs, &self.sketch.plane, x, y, 5.0);
                     }
                 }
+            }
+            if let Some((mu, mv)) = self.midpoint_marker(cursor_plane) {
+                // Midpoint snap preview: triangle only while drawing, and
+                // only when the midpoint would win the snap.
+                Self::push_plane_triangle(&mut hover_segs, &self.sketch.plane, (mu, mv), 4.0);
             }
             self.viewport.set_hover(hover_segs);
         }
@@ -4232,6 +4344,90 @@ mod tests {
         // Selected construction geometry highlights solid (the orange
         // selection channel carries the one pair, not dashes).
         assert_eq!(geo.highlighted.len(), 2, "solid pair, not dashes");
+    }
+
+    #[test]
+    fn drawing_snaps_to_line_midpoint() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        let p = app.add_point_snapped((25.0, 1.0), &[]);
+        let (x, y) = app.sketch.point_pos(p);
+        assert!((x - 25.0).abs() < 1e-9 && y.abs() < 1e-9, "placed at the midpoint");
+        assert!(app.sketch.constraints.iter().any(
+            |c| matches!(c, model::SketchConstraint::Midpoint { point, line: l } if *point == p && *l == line)
+        ));
+    }
+
+    #[test]
+    fn real_point_beats_midpoint() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        app.sketch.add_line(a, b);
+        let r = app.sketch.add_point(25.0, 0.0); // a real point ON the midpoint
+        let p = app.add_point_snapped((25.0, 0.5), &[]);
+        assert!(app.sketch.constraints.iter().any(
+            |c| matches!(c, model::SketchConstraint::Coincident { a: x, b: y }
+                if (*x == p && *y == r) || (*x == r && *y == p))
+        ));
+        assert!(
+            !app.sketch
+                .constraints
+                .iter()
+                .any(|c| matches!(c, model::SketchConstraint::Midpoint { .. }))
+        );
+    }
+
+    #[test]
+    fn midpoint_snap_visibility() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        assert_eq!(
+            app.midpoint_snap_at((25.0, 1.0)),
+            Some(line),
+            "within 8 mm of the midpoint"
+        );
+        assert_eq!(app.midpoint_snap_at((25.0, 20.0)), None, "too far");
+        // A real point nearer than the midpoint hides the candidate.
+        let r = app.sketch.add_point(25.5, 0.0);
+        assert_eq!(app.midpoint_snap_at((25.5, 0.5)), None, "real point wins");
+        let _ = r;
+    }
+
+    #[test]
+    fn midpoint_marker_visibility() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        // Marker only while a point-placing tool is armed.
+        app.arm_tool(Tool::Line);
+        assert!(app.midpoint_marker(Some((25.0, 1.0))).is_some(), "marker while drawing");
+        app.arm_tool(Tool::None);
+        assert!(
+            app.midpoint_marker(Some((25.0, 1.0))).is_none(),
+            "no marker in select mode"
+        );
+    }
+
+    #[test]
+    fn dimension_snap_stays_point_only() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        // A dimension click near the midpoint resolves to a real point or
+        // nothing — never a phantom midpoint.
+        assert_eq!(app.nearby_point((25.0, 1.0), &[]), None);
     }
 
     #[test]

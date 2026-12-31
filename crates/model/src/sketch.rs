@@ -499,13 +499,12 @@ impl Sketch {
                     .any(|e| matches!(e, SketchEntity::Line { id, .. } if *id == *lid))
                 {
                     for c in &self.constraints {
-                        if let SketchConstraint::Midpoint { point, line } = *c {
-                            if line == *lid
-                                && !dead_points.contains(&point)
-                                && !newly.contains(&point)
-                            {
-                                newly.push(point);
-                            }
+                        if let SketchConstraint::Midpoint { point, line } = *c
+                            && line == *lid
+                            && !dead_points.contains(&point)
+                            && !newly.contains(&point)
+                        {
+                            newly.push(point);
                         }
                     }
                 }
