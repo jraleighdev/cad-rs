@@ -1,7 +1,7 @@
 # Circle/arc dimension rendering and placement — design
 
 Date: 2026-12-30
-Status: draft (builder check running; awaiting requester approval)
+Status: approved (requester, 2026-12-30 — after builder check and three interaction calls)
 Board thread: "Point-to-point dimensions build" (msg_01MB4MFS43QQH9MV9C53EEBM0D)
 Follows: 2026-12-30-dimension-placement (offset + witness lines for Distance; shipped).
 
