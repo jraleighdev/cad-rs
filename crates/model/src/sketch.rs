@@ -202,6 +202,9 @@ pub struct Sketch {
     pub failed_constraints: Vec<usize>,
     /// Param handles marked dragged for the next solve (drag-to-solve).
     dragged: Vec<u32>,
+    /// Entity ids flagged as construction geometry: they solve and
+    /// dimension normally but are never part of an extruded profile.
+    pub construction: std::collections::BTreeSet<u32>,
     next_point: u32,
     next_entity: u32,
     next_param: u32,
@@ -232,6 +235,7 @@ impl Sketch {
             params: BTreeMap::new(),
             failed_constraints: Vec::new(),
             dragged: Vec::new(),
+            construction: std::collections::BTreeSet::new(),
             next_point: SKETCH_POINT_BASE,
             next_entity: SKETCH_ENTITY_BASE,
             next_param: SKETCH_PARAM_BASE,
@@ -446,6 +450,18 @@ impl Sketch {
         }
     }
 
+    /// Flag or unflag an entity as construction geometry (insert or
+    /// remove; the caller passes a real entity id).
+    pub fn toggle_construction(&mut self, entity_id: u32) {
+        if !self.construction.remove(&entity_id) {
+            self.construction.insert(entity_id);
+        }
+    }
+
+    pub fn is_construction(&self, entity_id: u32) -> bool {
+        self.construction.contains(&entity_id)
+    }
+
     /// Remove an entity (or a bare point) plus everything that only existed
     /// to support it: dependent entities, referenced points, and constraints
     /// referencing removed geometry.
@@ -484,6 +500,10 @@ impl Sketch {
         gone_entities: &std::collections::HashSet<u32>,
         gone_points: &std::collections::HashSet<u32>,
     ) {
+        // The construction set holds entity ids — prune it alongside the
+        // constraints so every removal path (delete, Esc truncation) keeps
+        // it honest.
+        self.construction.retain(|id| !gone_entities.contains(id));
         self.constraints.retain(|c| match *c {
             SketchConstraint::Coincident { a, b } => {
                 !(gone_points.contains(&a) || gone_points.contains(&b))
@@ -714,6 +734,9 @@ pub struct SketchData {
     pub entities: Vec<SketchEntity>,
     pub constraints: Vec<SketchConstraint>,
     pub params: BTreeMap<u32, f64>,
+    /// Construction-geometry entity ids; absent in pre-construction files.
+    #[serde(default)]
+    pub construction: std::collections::BTreeSet<u32>,
 }
 
 impl From<&Sketch> for SketchData {
@@ -724,6 +747,7 @@ impl From<&Sketch> for SketchData {
             entities: sk.entities.clone(),
             constraints: sk.constraints.clone(),
             params: sk.params.clone(),
+            construction: sk.construction.clone(),
         }
     }
 }
@@ -747,6 +771,7 @@ impl From<SketchData> for Sketch {
         // the workplane group (params 1-7), which a hand-trimmed file may
         // lack — solving without them aborts inside the C solver.
         sk.params.extend(data.params);
+        sk.construction = data.construction;
         sk.next_point = next_point;
         sk.next_entity = next_entity;
         sk.next_param = next_param;

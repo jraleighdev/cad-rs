@@ -355,23 +355,32 @@ impl ViewApp {
             } else {
                 &mut segs
             };
+            let mut local: Vec<[f32; 3]> = Vec::new();
             match *e {
                 model::SketchEntity::Line { p1, p2, .. } => {
                     let (au, av) = self.sketch.point_pos(p1);
                     let (bu, bv) = self.sketch.point_pos(p2);
                     let wa = self.sketch.plane.to_world(au, av);
                     let wb = self.sketch.plane.to_world(bu, bv);
-                    dest.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
-                    dest.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                    local.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                    local.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
                 }
                 model::SketchEntity::Circle { id, .. } => {
                     let ((cu, cv), r) = self.sketch.circle_center_radius(id);
-                    Self::push_plane_circle(dest, &self.sketch.plane, cu, cv, r);
+                    Self::push_plane_circle(&mut local, &self.sketch.plane, cu, cv, r);
                 }
                 model::SketchEntity::Arc { id, .. } => {
                     let (c, a, b) = self.sketch.arc_points(id);
-                    Self::push_plane_arc(dest, &self.sketch.plane, c, a, b);
+                    Self::push_plane_arc(&mut local, &self.sketch.plane, c, a, b);
                 }
+            }
+            if is_selected {
+                // Selected construction geometry still highlights solid.
+                dest.append(&mut local);
+            } else if self.sketch.is_construction(e.id()) {
+                Self::push_dashed(dest, &local);
+            } else {
+                dest.append(&mut local);
             }
         }
 
@@ -507,6 +516,47 @@ impl ViewApp {
             highlighted,
             dimensions,
             dimensions_highlighted,
+        }
+    }
+
+    /// Re-emit a solid polyline (chained [f32;3] pairs) as dashes:
+    /// 3 mm on, 2 mm off, in plane units; a run shorter than one dash
+    /// renders solid (wgpu lines are fixed-width, so dashing is the
+    /// construction differentiator).
+    fn push_dashed(dest: &mut Vec<[f32; 3]>, solid: &[[f32; 3]]) {
+        const ON: f32 = 3.0;
+        const PERIOD: f32 = 5.0; // ON + 2 mm off
+        let mut phase = 0.0f32; // position in the dash cycle, flows across chords
+        for pair in solid.as_chunks::<2>().0 {
+            let (a, b) = (pair[0], pair[1]);
+            let seg = ((b[0] - a[0]).powi(2)
+                + (b[1] - a[1]).powi(2)
+                + (b[2] - a[2]).powi(2))
+                .sqrt();
+            if seg < 1e-9 {
+                continue;
+            }
+            let mut s = 0.0f32;
+            while s < seg {
+                let on = phase < ON;
+                let step = if on { ON - phase } else { PERIOD - phase };
+                let end = seg.min(s + step);
+                if on {
+                    let t = |x: f32| x / seg;
+                    dest.push([
+                        a[0] + (b[0] - a[0]) * t(s),
+                        a[1] + (b[1] - a[1]) * t(s),
+                        a[2] + (b[2] - a[2]) * t(s),
+                    ]);
+                    dest.push([
+                        a[0] + (b[0] - a[0]) * t(end),
+                        a[1] + (b[1] - a[1]) * t(end),
+                        a[2] + (b[2] - a[2]) * t(end),
+                    ]);
+                }
+                phase = (phase + (end - s)) % PERIOD;
+                s = end;
+            }
         }
     }
 
@@ -1204,6 +1254,43 @@ impl ViewApp {
             }
         }
         self.re_solve();
+    }
+
+    /// Q with entities selected: toggle each between profile and
+    /// construction (the Onshape convention, same select-then-act
+    /// pattern as Delete). Points and the origin are ignored.
+    fn toggle_construction_selected(&mut self) {
+        let ids: Vec<u32> = self
+            .selected
+            .iter()
+            .filter_map(|sel| match *sel {
+                Selection::Line(id) | Selection::Circle(id) | Selection::Arc(id) => Some(id),
+                Selection::Point(_) => None,
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let n = ids.len();
+        for id in &ids {
+            self.sketch.toggle_construction(*id);
+        }
+        // Status text reflects the after-state: how many of the toggled
+        // ids are flagged now.
+        let flagged = ids
+            .iter()
+            .filter(|id| self.sketch.is_construction(**id))
+            .count();
+        self.status_hint = Some(if flagged == 0 {
+            (StatusSeverity::Info, format!("{n} → profile"))
+        } else {
+            (
+                StatusSeverity::Info,
+                format!("{flagged} → construction"),
+            )
+        });
+        self.sketch_dirty = true;
+        self.part_dirty = true;
     }
 
     /// Press in sketch mode with no tool: grab a point (8 mm) to drag, or
@@ -2622,6 +2709,7 @@ impl eframe::App for ViewApp {
         let mut zoom = 1.0f32;
         let mut cancelled = false;
         let mut delete_requested = false;
+        let mut construction_requested = false;
         let mut cursor_plane: Option<(f64, f64)> = None;
         let mut press_started = false;
         let mut released = false;
@@ -2665,6 +2753,7 @@ impl eframe::App for ViewApp {
                 if !self.selected.is_empty() && i.key_pressed(egui::Key::Delete) {
                     delete_requested = true;
                 }
+                construction_requested = i.key_pressed(egui::Key::Q);
             }
             zoom = (1.0f32 - i.smooth_scroll_delta().y * 0.0015).max(1e-3);
         });
@@ -2685,6 +2774,9 @@ impl eframe::App for ViewApp {
         }
         if delete_requested {
             self.delete_selected();
+        }
+        if construction_requested {
+            self.toggle_construction_selected();
         }
 
         // Current cursor position on the sketch plane, for rubber-band
@@ -4053,6 +4145,93 @@ mod tests {
             "bare point should be box-selectable, selected={:?}",
             app.selected
         );
+    }
+
+    #[test]
+    fn q_toggle_flags_selected_entity() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.selected = vec![Selection::Line(line)];
+        app.toggle_construction_selected();
+        assert!(app.sketch.is_construction(line));
+        assert!(app.part_dirty);
+        assert!(app.status_hint.is_some());
+    }
+
+    #[test]
+    fn q_toggle_twice_returns_to_profile() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.selected = vec![Selection::Line(line)];
+        app.toggle_construction_selected();
+        app.toggle_construction_selected();
+        assert!(!app.sketch.is_construction(line));
+    }
+
+    #[test]
+    fn q_toggle_ignores_point_selection() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.selected = vec![Selection::Point(a)];
+        app.toggle_construction_selected();
+        assert!(!app.sketch.is_construction(line));
+    }
+
+    #[test]
+    fn construction_line_renders_dashed() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        let base = app.sketch_segments(None).normal.len(); // solid: one pair
+        app.sketch.toggle_construction(line);
+        app.sketch_dirty = true;
+        let dashed = app.sketch_segments(None).normal.len();
+        assert!(dashed > base, "a dashed 50 mm line emits more than its one pair");
+    }
+
+    #[test]
+    fn short_construction_line_stays_visible() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(2.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.sketch.toggle_construction(line);
+        app.sketch_dirty = true;
+        let n = app.sketch_segments(None).normal.len();
+        // 2 mm line: shorter than one dash — must render.
+        let mut probe = Vec::new();
+        let solid = [[0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        ViewApp::push_dashed(&mut probe, &solid);
+        assert_eq!(probe.len(), 2, "sub-dash run renders solid");
+        assert!(n >= 2, "line pair still present");
+    }
+
+    #[test]
+    fn selected_construction_highlights_solid() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.sketch.toggle_construction(line);
+        app.selected = vec![Selection::Line(line)];
+        app.sketch_dirty = true;
+        let geo = app.sketch_segments(None);
+        // Selected construction geometry highlights solid (the orange
+        // selection channel carries the one pair, not dashes).
+        assert_eq!(geo.highlighted.len(), 2, "solid pair, not dashes");
     }
 
     #[test]
