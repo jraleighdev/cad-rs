@@ -35,7 +35,7 @@ fn diameter_solves_circle() {
     let mut sk = Sketch::new();
     let c = sk.add_point(10.0, 10.0);
     let circle = sk.add_circle(c, 50.0);
-    sk.add_constraint(SketchConstraint::Diameter { circle, value: 25.0, var: None })
+    sk.add_constraint(SketchConstraint::Diameter { circle, value: 25.0, var: None, angle: 0.0 })
         .unwrap();
     assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
     let (_, radius) = sk.circle_center_radius(circle);
@@ -395,7 +395,7 @@ fn diameter_constraint_accepts_arc_and_edits() {
     let arc = sk.add_arc(c, a, b);
     // Diameter = 40 at add time.
     let idx = sk
-        .add_constraint(SketchConstraint::Diameter { circle: arc, value: 40.0, var: None })
+        .add_constraint(SketchConstraint::Diameter { circle: arc, value: 40.0, var: None, angle: 0.0 })
         .expect("diameter accepted on arc");
     assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
     // Edit the diameter to 20: the solver moves the geometry to fit.

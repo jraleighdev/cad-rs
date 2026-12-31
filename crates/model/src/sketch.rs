@@ -91,6 +91,10 @@ pub enum SketchConstraint {
         value: f64,
         #[serde(default)]
         var: Option<String>,
+        /// Placement angle of the in-canvas dimension line, in degrees
+        /// CCW from +u in the sketch plane (display-only).
+        #[serde(default)]
+        angle: f64,
     },
     Horizontal { line: u32 },
     Vertical { line: u32 },
@@ -409,6 +413,26 @@ impl Sketch {
         match c {
             SketchConstraint::Distance { offset: o, .. } => {
                 *o = offset;
+                Ok(())
+            }
+            _ => Err(SketchError::UnknownConstraint),
+        }
+    }
+
+    /// Set a Diameter dimension's placement angle by index, in degrees
+    /// CCW from +u. Display only — the value is untouched.
+    pub fn set_dimension_angle(
+        &mut self,
+        index: u32,
+        angle: f64,
+    ) -> Result<(), SketchError> {
+        let c = self
+            .constraints
+            .get_mut(index as usize)
+            .ok_or(SketchError::UnknownConstraint)?;
+        match c {
+            SketchConstraint::Diameter { angle: a, .. } => {
+                *a = angle;
                 Ok(())
             }
             _ => Err(SketchError::UnknownConstraint),

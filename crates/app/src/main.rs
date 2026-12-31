@@ -275,14 +275,7 @@ impl ViewApp {
                             }
                             let (ux, uy) = ((ox - fx) / l, (oy - fy) / l);
                             // Inward = toward the other foot; strokes splay 30°.
-                            let (sx, sy) = (ux * 4.0, uy * 4.0);
-                            for sign in [-1.0, 1.0] {
-                                let cos = 30f64.to_radians().cos();
-                                let sin = 30f64.to_radians().sin() * sign;
-                                let (rx, ry) = (sx * cos - sy * sin, sx * sin + sy * cos);
-                                push((fx + rx, fy + ry), &mut group);
-                                push((fx, fy), &mut group);
-                            }
+                            Self::push_arrowhead(&mut group, &self.sketch.plane, foot, (ux, uy));
                         }
                     }
                     if hovered_dimension == Some(ci) {
@@ -291,13 +284,20 @@ impl ViewApp {
                         dimensions.extend(group);
                     }
                 }
-                model::SketchConstraint::Diameter { circle, .. } => {
-                    // Radius line along +u: center to the circle's edge.
-                    if let Some(((cu, cv), r)) = self.diameter_target(circle) {
-                        let wc = self.sketch.plane.to_world(cu, cv);
-                        let we = self.sketch.plane.to_world(cu + r, cv);
-                        dimensions.push([wc[0] as f32, wc[1] as f32, wc[2] as f32]);
-                        dimensions.push([we[0] as f32, we[1] as f32, we[2] as f32]);
+                model::SketchConstraint::Diameter { circle, value, angle, .. } => {
+                    if let Some(geom) = self.diameter_geometry(circle, value, angle) {
+                        let push_pair = |out: &mut Vec<[f32; 3]>, p: ((f64, f64), (f64, f64))| {
+                            let w0 = self.sketch.plane.to_world(p.0 .0, p.0 .1);
+                            let w1 = self.sketch.plane.to_world(p.1 .0, p.1 .1);
+                            out.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
+                            out.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
+                        };
+                        for seg in &geom.segments {
+                            push_pair(&mut dimensions, *seg);
+                        }
+                        for (tip, dir) in &geom.arrows {
+                            Self::push_arrowhead(&mut dimensions, &self.sketch.plane, *tip, *dir);
+                        }
                     }
                 }
                 _ => {}
@@ -493,6 +493,31 @@ impl ViewApp {
             highlighted,
             dimensions,
             dimensions_highlighted,
+        }
+    }
+
+    /// Arrowhead strokes: two ~4 mm lines splayed ~30° off `dir`, behind
+    /// the tip (the tip is where the arrow points).
+    fn push_arrowhead(
+        segs: &mut Vec<[f32; 3]>,
+        plane: &model::Plane,
+        tip: (f64, f64),
+        dir: (f64, f64),
+    ) {
+        let l = dir.0.hypot(dir.1);
+        if l < 1e-9 {
+            return;
+        }
+        let (ux, uy) = (dir.0 / l, dir.1 / l);
+        let (sx, sy) = (ux * 4.0, uy * 4.0);
+        for sign in [-1.0, 1.0] {
+            let cos = 30f64.to_radians().cos();
+            let sin = 30f64.to_radians().sin() * sign;
+            let (rx, ry) = (sx * cos - sy * sin, sx * sin + sy * cos);
+            let w = plane.to_world(tip.0 + rx, tip.1 + ry);
+            segs.push([w[0] as f32, w[1] as f32, w[2] as f32]);
+            let wt = plane.to_world(tip.0, tip.1);
+            segs.push([wt[0] as f32, wt[1] as f32, wt[2] as f32]);
         }
     }
 
@@ -1465,6 +1490,7 @@ impl ViewApp {
                 circle: id,
                 value: 2.0 * r,
                 var: None,
+                angle: 0.0,
             }];
         }
         match (first_line, second_line) {
@@ -1522,6 +1548,7 @@ impl ViewApp {
                     circle: id,
                     value: 2.0 * r,
                     var: None,
+                    angle: 0.0,
                 }
             }
             Selection::Line(id) => {
@@ -1556,12 +1583,93 @@ impl ViewApp {
                     circle: id,
                     value: radius * 2.0,
                     var: None,
+                    angle: 0.0,
                 }
             }
             Selection::Point(_) => return,
         };
         let _ = self.sketch.add_constraint(constraint);
         self.re_solve();
+    }
+
+    /// Everything the Diameter rendering and picking need, derived from
+    /// the current geometry and the stored angle. `None` for unknown or
+    /// degenerate (r < 1e-6) targets.
+    fn diameter_geometry(
+        &self,
+        circle: u32,
+        value: f64,
+        angle_deg: f64,
+    ) -> Option<DiameterGeom> {
+        let ((cu, cv), r) = self.diameter_target(circle)?;
+        if r < 1e-6 {
+            return None;
+        }
+        let theta = angle_deg.to_radians();
+        let is_arc = self.sketch.entities.iter().any(
+            |e| matches!(*e, model::SketchEntity::Arc { id, .. } if id == circle),
+        );
+        if is_arc {
+            // Radius leader: the attach angle clamps into the arc's CCW
+            // sweep (exact ties go to the sweep's end angle); the clamped
+            // angle θ′ drives everything.
+            let (c, start, end) = self.sketch.arc_points(circle);
+            let s0 = (start.1 - c.1).atan2(start.0 - c.0);
+            let s1 = (end.1 - c.1).atan2(end.0 - c.0);
+            let sweep = {
+                let mut sw = s1 - s0;
+                while sw <= 0.0 {
+                    sw += std::f64::consts::TAU;
+                }
+                sw
+            };
+            let in_sweep = |t: f64| -> bool {
+                let mut dt = t - s0;
+                while dt < 0.0 {
+                    dt += std::f64::consts::TAU;
+                }
+                dt <= sweep
+            };
+            let theta = if in_sweep(theta) {
+                theta
+            } else {
+                // Distance to each end going CCW from it: pick the nearer.
+                let d0 = (s0 - theta).rem_euclid(std::f64::consts::TAU);
+                let d1 = (theta - s1).rem_euclid(std::f64::consts::TAU);
+                if d0 <= d1 {
+                    s0
+                } else {
+                    s1
+                }
+            };
+            let (dir_x, dir_y) = (theta.cos(), theta.sin());
+            let attach = (c.0 + r * dir_x, c.1 + r * dir_y);
+            let outer = (c.0 + (r + 10.0) * dir_x, c.1 + (r + 10.0) * dir_y);
+            return Some(DiameterGeom {
+                pick: (outer, attach),
+                segments: vec![(outer, attach)],
+                // The arrow points inward: tip on the arc, strokes outside.
+                arrows: vec![(attach, (-dir_x, -dir_y))],
+                label_anchor: (outer.0 + 2.0 * dir_x, outer.1 + 2.0 * dir_y),
+                label: format!("R{:.1}", value / 2.0),
+            });
+        }
+        // Circle: the through-center diameter line.
+        let attach_a = (cu + r * theta.cos(), cv + r * theta.sin());
+        let attach_b = (cu - r * theta.cos(), cv - r * theta.sin());
+        Some(DiameterGeom {
+            pick: (attach_a, attach_b),
+            segments: vec![(attach_a, attach_b)],
+            arrows: vec![
+                (attach_a, (theta.cos(), theta.sin())),
+                (attach_b, (-theta.cos(), -theta.sin())),
+            ],
+            label_anchor: (
+                attach_a.0 + 4.0 * theta.cos(),
+                attach_a.1 + 4.0 * theta.sin(),
+            ),
+            label: format!("⌀{value:.1}"),
+        })
     }
 
     /// Center + radius of the circle *or arc* a Diameter constraint
@@ -1674,18 +1782,22 @@ impl ViewApp {
                     };
                     labels.push((format!("{value:.1}"), anchor));
                 }
-                model::SketchConstraint::Diameter { circle, value, .. } => {
-                    if let Some(((cu, cv), r)) = self.diameter_target(circle) {
-                        let wc = self.sketch.plane.to_world(cu, cv);
-                        let we = self.sketch.plane.to_world(cu + r, cv);
-                        labels.push((
-                            format!("⌀{value:.1}"),
-                            [
-                                (wc[0] + we[0]) / 2.0,
-                                (wc[1] + we[1]) / 2.0,
-                                (wc[2] + we[2]) / 2.0,
-                            ],
-                        ));
+                model::SketchConstraint::Diameter { circle, value, angle, .. } => {
+                    match self.diameter_geometry(circle, value, angle) {
+                        Some(geom) => {
+                            let w = self.sketch.plane.to_world(
+                                geom.label_anchor.0,
+                                geom.label_anchor.1,
+                            );
+                            labels.push((geom.label, [w[0], w[1], w[2]]));
+                        }
+                        // Degenerate: label at the circle's center.
+                        None => {
+                            if let Some(((cu, cv), _)) = self.diameter_target(circle) {
+                                let w = self.sketch.plane.to_world(cu, cv);
+                                labels.push((format!("⌀{value:.1}"), [w[0], w[1], w[2]]));
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -2200,6 +2312,19 @@ impl ViewApp {
 /// highlighted (selected) subset.
 /// Plane-space feet + normal of a Distance dimension's witness lines.
 type Feet = ((f64, f64), (f64, f64), (f64, f64));
+
+/// A Diameter dimension's derived geometry: pick segment, rendered
+/// segments, arrow tips (with their pointing directions), label.
+struct DiameterGeom {
+    /// The line/leader to grab (plane mm); consumed by the placement
+    /// drag's pick (wired in the interaction task).
+    #[allow(dead_code)]
+    pick: ((f64, f64), (f64, f64)),
+    segments: Vec<((f64, f64), (f64, f64))>,
+    arrows: Vec<((f64, f64), (f64, f64))>,
+    label_anchor: (f64, f64),
+    label: String,
+}
 
 struct OverlayGeometry {
     normal: Vec<[f32; 3]>,
@@ -4515,14 +4640,12 @@ mod tests {
         let c = app.sketch.add_point(40.0, 40.0);
         let _circ = app.sketch.add_circle(c, 0.0); // degenerate
         app.sketch
-            .add_constraint(model::SketchConstraint::Diameter { circle: _circ, value: 0.0, var: None })
+            .add_constraint(model::SketchConstraint::Diameter { circle: _circ, value: 0.0, var: None, angle: 0.0 })
             .unwrap();
         app.re_solve();
-        let dims = app.sketch_segments(None).dimensions;
-        assert_eq!(dims.len(), 2);
         assert!(
-            dims.iter().all(|p| p.iter().all(|v| v.is_finite())),
-            "a zero-radius circle renders finite geometry: {dims:?}"
+            app.sketch_segments(None).dimensions.is_empty(),
+            "a zero-radius circle renders no line (label only)"
         );
     }
 
@@ -4539,7 +4662,7 @@ mod tests {
         let c = app.sketch.add_point(40.0, 40.0);
         let _circ = app.sketch.add_circle(c, 25.0);
         app.sketch
-            .add_constraint(model::SketchConstraint::Diameter { circle: _circ, value: 50.0, var: None })
+            .add_constraint(model::SketchConstraint::Diameter { circle: _circ, value: 50.0, var: None, angle: 0.0 })
             .unwrap();
         app.re_solve();
         let labels = app.dimension_labels();
@@ -4586,18 +4709,19 @@ mod tests {
         let e = app.sketch.add_point(40.0, 15.0);
         let arc = app.sketch.add_arc(c, s, e);
         app.sketch
-            .add_constraint(model::SketchConstraint::Diameter { circle: arc, value: 50.0, var: None })
+            .add_constraint(model::SketchConstraint::Diameter { circle: arc, value: 50.0, var: None, angle: 0.0 })
             .unwrap();
         app.re_solve();
         let dims = app.sketch_segments(None).dimensions;
-        assert_eq!(dims.len(), 2);
+        // The R leader: from outside down to the attach point on the arc.
+        assert!(dims.len() >= 4, "leader + arrowhead strokes: {dims:?}");
         assert!(
             dims.iter().all(|p| p.iter().all(|v| v.is_finite())),
             "an arc's diameter connector renders finite geometry"
         );
         assert!(
-            app.dimension_labels().iter().any(|(t, _)| t == "⌀50.0"),
-            "an arc's diameter gets its label"
+            app.dimension_labels().iter().any(|(t, _)| t == "R25.0"),
+            "an arc's diameter gets its radius label"
         );
     }
 
@@ -5034,6 +5158,142 @@ mod tests {
         // The production press path carries the real screen position.
         app.pointer_press_at((200.0, 200.0), Some(screen), rect);
         assert_eq!(app.dimension_dragging, Some(idx));
+    }
+
+    #[test]
+    fn circle_dim_renders_angled_line() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let circ = app.sketch.add_circle(c, 25.0);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: circ,
+                value: 50.0,
+                var: None,
+                angle: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
+        // The through-center line spans the circle at angle 0.
+        assert!(dims.contains(&v(65.0, 40.0)) && dims.contains(&v(15.0, 40.0)));
+        // Label outside the circle, past the primary attach point.
+        assert!(
+            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0"
+                && ((w[0] - 69.0).abs() < 1e-9 && (w[1] - 40.0).abs() < 1e-9)),
+            "label outside the circle: {:?}",
+            app.dimension_labels()
+        );
+    }
+
+    #[test]
+    fn circle_dim_angle_rotates_rendering() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let circ = app.sketch.add_circle(c, 25.0);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: circ,
+                value: 50.0,
+                var: None,
+                angle: 90.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
+        assert!(dims.contains(&v(40.0, 65.0)) && dims.contains(&v(40.0, 15.0)));
+        assert!(
+            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0"
+                && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 69.0).abs() < 1e-9)),
+            "label follows the rotation"
+        );
+    }
+
+    #[test]
+    fn arc_dim_renders_radius_leader() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let s = app.sketch.add_point(65.0, 40.0);
+        let e = app.sketch.add_point(40.0, 65.0);
+        let arc = app.sketch.add_arc(c, s, e); // sweep 0°→90°, r 25
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: arc,
+                value: 50.0,
+                var: None,
+                angle: 90.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
+        // Leader: from outside (r+10) down to the attach point on the arc.
+        assert!(dims.contains(&v(40.0, 75.0)) && dims.contains(&v(40.0, 65.0)));
+        // Label outside, past the leader's outer end.
+        assert!(
+            app.dimension_labels().iter().any(|(t, w)| t == "R25.0"
+                && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 77.0).abs() < 1e-9)),
+            "R label outside the arc: {:?}",
+            app.dimension_labels()
+        );
+    }
+
+    #[test]
+    fn arc_angle_clamps_to_sweep() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let s = app.sketch.add_point(65.0, 40.0);
+        let e = app.sketch.add_point(40.0, 65.0);
+        let arc = app.sketch.add_arc(c, s, e); // sweep 0°→90°
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: arc,
+                value: 50.0,
+                var: None,
+                angle: 180.0, // outside the sweep
+            })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
+        // Clamped to the nearer sweep end (90°): same geometry as 90.
+        assert!(dims.contains(&v(40.0, 75.0)) && dims.contains(&v(40.0, 65.0)));
+        assert!(
+            !dims.contains(&v(-60.0, 40.0)),
+            "the arrow never lands off the arc's sweep"
+        );
+    }
+
+    #[test]
+    fn degenerate_diameter_renders_label_only() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let circ = app.sketch.add_circle(c, 0.0);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: circ,
+                value: 0.0,
+                var: None,
+                angle: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        assert!(
+            app.sketch_segments(None).dimensions.is_empty(),
+            "a zero-radius circle renders no line"
+        );
+        assert!(
+            app.dimension_labels().iter().any(|(t, w)| t == "⌀0.0"
+                && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 40.0).abs() < 1e-9)),
+            "label still renders at the center"
+        );
     }
 
     #[test]

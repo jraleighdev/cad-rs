@@ -202,6 +202,65 @@ fn set_dimension_offset_sets_only_the_offset() {
 }
 
 #[test]
+fn dimension_angle_serde_defaults_and_roundtrips() {
+    let mut sk = Sketch::on_plane(Plane::XY);
+    let c = sk.add_point(40.0, 40.0);
+    let circ = sk.add_circle(c, 25.0);
+    let _ = sk.add_constraint(SketchConstraint::Diameter {
+        circle: circ,
+        value: 50.0,
+        var: None,
+        angle: 90.0,
+    });
+
+    // Old file: no "angle" key → angle 0.0.
+    let mut old: serde_json::Value = serde_json::to_value(&sk).unwrap();
+    for constr in old["constraints"].as_array_mut().unwrap() {
+        if let Some(d) = constr.get_mut("Diameter").and_then(|d| d.as_object_mut()) {
+            d.remove("angle");
+        }
+    }
+    let back: Sketch = serde_json::from_value(old).unwrap();
+    let SketchConstraint::Diameter { angle, .. } = &back.constraints[0] else {
+        panic!("diameter constraint");
+    };
+    assert_eq!(*angle, 0.0, "old files load at angle 0");
+
+    // New file: the angle round-trips.
+    let json = serde_json::to_string(&sk).unwrap();
+    assert!(json.contains("\"angle\":90.0"), "angle rides in the JSON");
+    let back: Sketch = serde_json::from_str(&json).unwrap();
+    let SketchConstraint::Diameter { angle, .. } = &back.constraints[0] else {
+        panic!("diameter constraint");
+    };
+    assert_eq!(*angle, 90.0);
+
+    // set_dimension_angle sets it and never touches the value.
+    sk.set_dimension_angle(0, 45.0).unwrap();
+    let SketchConstraint::Diameter { value, angle, .. } = &sk.constraints[0] else {
+        panic!("diameter constraint");
+    };
+    assert_eq!(*angle, 45.0);
+    assert_eq!(*value, 50.0);
+    // A value edit leaves the angle alone.
+    sk.set_dimension(0, 60.0).unwrap();
+    let SketchConstraint::Diameter { value, angle, .. } = &sk.constraints[0] else {
+        panic!("diameter constraint");
+    };
+    assert_eq!(*value, 60.0);
+    assert_eq!(*angle, 45.0);
+
+    // Non-dimension constraints refuse.
+    let a = sk.add_point(0.0, 0.0);
+    let b = sk.add_point(10.0, 0.0);
+    let cidx = sk.add_constraint(SketchConstraint::Coincident { a, b }).unwrap();
+    assert_eq!(
+        sk.set_dimension_angle(cidx, 5.0),
+        Err(SketchError::UnknownConstraint)
+    );
+}
+
+#[test]
 fn part_variables_roundtrip() {
     let sk = Sketch::on_plane(Plane::XY);
     let mut part = Part::from_sketch("bracket", &sk);
