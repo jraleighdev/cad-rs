@@ -294,6 +294,63 @@ fn dimension_angle_serde_defaults_and_roundtrips() {
 }
 
 #[test]
+fn incident_file_loads_and_survives_failures() {
+    // The requester's saved state from the "adding a dimension to the arc
+    // broke everything" incident: rectangle + top arc + ⌀10 on the arc
+    // (conflicting with the pinned ends) + width-bound distances. It must
+    // load completely, solve to Inconsistent without mutating anything,
+    // and round-trip.
+    let path = std::path::PathBuf::new()
+        .join("tests")
+        .join("fixtures")
+        .join("error_incident.cadrs");
+    let part = Part::load(&path).unwrap();
+    assert_eq!(part.variables.len(), 1, "the width variable survived");
+    let mut sk = part.clone().into_first_sketch().unwrap();
+    assert_eq!(sk.entities.len(), 5, "4 lines + 1 arc");
+    assert_eq!(sk.constraints.len(), 10, "nothing was lost in the file");
+    assert_eq!(part.variables.len(), 1, "the width variable survived");
+
+    let params_before = sk.params.clone();
+    let status = sk.solve();
+    assert!(
+        matches!(
+            status,
+            model::SolveStatus::Inconsistent | model::SolveStatus::DidntConverge
+        ),
+        "the ⌀10 conflicts with the pinned ends: {status:?}"
+    );
+    assert_eq!(
+        sk.params, params_before,
+        "a failed solve must not deform the loaded sketch"
+    );
+    assert_eq!(sk.failed_constraints.len(), 1, "the conflicting ⌀ is marked");
+
+    // The reported recovery: entering a workable value resolves again —
+    // ⌀20 matches the pinned semicircle.
+    let dia_idx = sk
+        .constraints
+        .iter()
+        .position(|c| matches!(c, model::SketchConstraint::Diameter { .. }))
+        .unwrap() as u32;
+    let _ = sk.set_dimension(dia_idx, 20.0);
+    let status = sk.solve();
+    assert!(
+        matches!(status, model::SolveStatus::SolvedOk { .. } | model::SolveStatus::RedundantOk),
+        "the workable value resolves: {status:?}"
+    );
+
+    // And the whole thing round-trips.
+    let out = std::env::temp_dir().join("cadrs-incident-roundtrip.cadrs");
+    let mut back_part = Part::from_sketch("incident", &sk);
+    back_part.variables = part.variables.clone();
+    back_part.save(&out).unwrap();
+    let re = Part::load(&out).unwrap();
+    assert_eq!(re.into_first_sketch().unwrap().constraints.len(), 10);
+    let _ = std::fs::remove_file(&out);
+}
+
+#[test]
 fn part_variables_roundtrip() {
     let sk = Sketch::on_plane(Plane::XY);
     let mut part = Part::from_sketch("bracket", &sk);
