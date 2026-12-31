@@ -215,11 +215,12 @@ impl ViewApp {
                 }
                 model::SketchConstraint::Diameter { circle, .. } => {
                     // Radius line along +u: center to the circle's edge.
-                    let ((cu, cv), r) = self.sketch.circle_center_radius(circle);
-                    let wc = self.sketch.plane.to_world(cu, cv);
-                    let we = self.sketch.plane.to_world(cu + r, cv);
-                    dimensions.push([wc[0] as f32, wc[1] as f32, wc[2] as f32]);
-                    dimensions.push([we[0] as f32, we[1] as f32, we[2] as f32]);
+                    if let Some(((cu, cv), r)) = self.diameter_target(circle) {
+                        let wc = self.sketch.plane.to_world(cu, cv);
+                        let we = self.sketch.plane.to_world(cu + r, cv);
+                        dimensions.push([wc[0] as f32, wc[1] as f32, wc[2] as f32]);
+                        dimensions.push([we[0] as f32, we[1] as f32, we[2] as f32]);
+                    }
                 }
                 _ => {}
             }
@@ -394,6 +395,7 @@ impl ViewApp {
 
         // Dimension rubber band: from the captured point to the point
         // under the cursor (the same snap that will capture the click).
+        // Violet, like the finished connector it previews.
         if self.tool == Tool::Dimension
             && let (Some((cu, cv)), Some(a)) = (cursor, self.dimension_first)
         {
@@ -404,8 +406,8 @@ impl ViewApp {
                 .map(|p| self.sketch.point_pos(p))
                 .unwrap_or((cu, cv));
             let wb = self.sketch.plane.to_world(end.0, end.1);
-            segs.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
-            segs.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+            dimensions.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+            dimensions.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
         }
 
         OverlayGeometry {
@@ -1410,6 +1412,29 @@ impl ViewApp {
         self.re_solve();
     }
 
+    /// Center + radius of the circle *or arc* a Diameter constraint
+    /// targets — the panel offers Diameter on selected arcs, so the
+    /// render path must resolve both.
+    fn diameter_target(&self, id: u32) -> Option<((f64, f64), f64)> {
+        for e in &self.sketch.entities {
+            match *e {
+                model::SketchEntity::Circle { id: i, .. } if i == id => {
+                    return Some(self.sketch.circle_center_radius(id));
+                }
+                model::SketchEntity::Arc { id: i, .. } if i == id => {
+                    // arc_points yields plane positions: (center, start, end).
+                    let (c, a, _) = self.sketch.arc_points(id);
+                    return Some((
+                        c,
+                        ((a.0 - c.0).powi(2) + (a.1 - c.1).powi(2)).sqrt(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Label text and world anchor per dimension, for the in-canvas
     /// labels drawn over the viewport.
     fn dimension_labels(&self) -> Vec<(String, [f64; 3])> {
@@ -1431,17 +1456,18 @@ impl ViewApp {
                     ));
                 }
                 model::SketchConstraint::Diameter { circle, value, .. } => {
-                    let ((cu, cv), r) = self.sketch.circle_center_radius(circle);
-                    let wc = self.sketch.plane.to_world(cu, cv);
-                    let we = self.sketch.plane.to_world(cu + r, cv);
-                    labels.push((
-                        format!("⌀{value:.1}"),
-                        [
-                            (wc[0] + we[0]) / 2.0,
-                            (wc[1] + we[1]) / 2.0,
-                            (wc[2] + we[2]) / 2.0,
-                        ],
-                    ));
+                    if let Some(((cu, cv), r)) = self.diameter_target(circle) {
+                        let wc = self.sketch.plane.to_world(cu, cv);
+                        let we = self.sketch.plane.to_world(cu + r, cv);
+                        labels.push((
+                            format!("⌀{value:.1}"),
+                            [
+                                (wc[0] + we[0]) / 2.0,
+                                (wc[1] + we[1]) / 2.0,
+                                (wc[2] + we[2]) / 2.0,
+                            ],
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -1466,6 +1492,13 @@ impl ViewApp {
             rect.left() + (ndc.x + 1.0) / 2.0 * rect.width(),
             rect.top() + (1.0 - ndc.y) / 2.0 * rect.height(),
         ))
+    }
+
+    /// Whether the sketch/highlight overlay needs re-uploading this frame.
+    fn overlay_upload_needed(&self) -> bool {
+        self.sketch_dirty
+            || (self.tool != Tool::None
+                && (self.sketch_last_point.is_some() || self.dimension_first.is_some()))
     }
 
     fn export_stl_dialog(&self) {
@@ -2362,7 +2395,7 @@ impl eframe::App for ViewApp {
         // The overlay re-renders whenever the sketch changes OR the cursor
         // moves in a tool chain (rubber band) — cheap, so rebuild per frame
         // while a tool is active.
-        if self.sketch_dirty || (self.tool != Tool::None && self.sketch_last_point.is_some()) {
+        if self.overlay_upload_needed() {
             let geo = self.sketch_segments(cursor_plane);
             self.viewport.set_sketch(geo.normal, geo.highlighted);
             self.viewport.set_dimension_overlay(geo.dimensions);
@@ -4321,6 +4354,53 @@ mod tests {
             .project_to_screen(rect, [0.0, 0.0, 0.0])
             .expect("the origin is in front of the default camera");
         assert!(rect.contains(center), "origin projects inside: {center:?}");
+    }
+
+    #[test]
+    fn diameter_render_handles_arc() {
+        // The panel offers Diameter on selected arcs; the render path must
+        // resolve an arc's center/radius, not panic on it.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let s = app.sketch.add_point(65.0, 40.0);
+        let e = app.sketch.add_point(40.0, 15.0);
+        let arc = app.sketch.add_arc(c, s, e);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter { circle: arc, value: 50.0, var: None })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        assert_eq!(dims.len(), 2);
+        assert!(
+            dims.iter().all(|p| p.iter().all(|v| v.is_finite())),
+            "an arc's diameter connector renders finite geometry"
+        );
+        assert!(
+            app.dimension_labels().iter().any(|(t, _)| t == "⌀50.0"),
+            "an arc's diameter gets its label"
+        );
+    }
+
+    #[test]
+    fn dimension_preview_gate_opens_after_first_click() {
+        // The rubber-band preview must upload while the tool holds its
+        // first point — the gate is what makes the ruled preview real.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.re_solve();
+        app.part_dirty = false;
+        app.sketch_dirty = false;
+        app.arm_tool(Tool::Dimension);
+        assert!(!app.overlay_upload_needed(), "armed, nothing captured yet");
+        app.sketch_click((31.0, 31.0));
+        assert!(
+            app.overlay_upload_needed(),
+            "holding the first point re-uploads the overlay per frame"
+        );
     }
 
     #[test]
