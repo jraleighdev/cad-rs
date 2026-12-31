@@ -374,8 +374,10 @@ impl ViewApp {
                     Self::push_plane_arc(&mut local, &self.sketch.plane, c, a, b);
                 }
             }
-            if self.sketch.is_construction(e.id()) {
+            if is_selected {
                 // Selected construction geometry still highlights solid.
+                dest.append(&mut local);
+            } else if self.sketch.is_construction(e.id()) {
                 Self::push_dashed(dest, &local);
             } else {
                 dest.append(&mut local);
@@ -4146,7 +4148,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn q_toggle_flags_selected_entity() {
         let mut app = ViewApp::default();
         app.enter_sketch();
@@ -4197,7 +4198,6 @@ mod tests {
         app.sketch_dirty = true;
         let dashed = app.sketch_segments(None).normal.len();
         assert!(dashed > base, "a dashed 50 mm line emits more than its one pair");
-        let _ = line;
     }
 
     #[test]
@@ -4216,9 +4216,25 @@ mod tests {
         ViewApp::push_dashed(&mut probe, &solid);
         assert_eq!(probe.len(), 2, "sub-dash run renders solid");
         assert!(n >= 2, "line pair still present");
-        let _ = line;
     }
 
+    #[test]
+    fn selected_construction_highlights_solid() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.sketch.toggle_construction(line);
+        app.selected = vec![Selection::Line(line)];
+        app.sketch_dirty = true;
+        let geo = app.sketch_segments(None);
+        // Selected construction geometry highlights solid (the orange
+        // selection channel carries the one pair, not dashes).
+        assert_eq!(geo.highlighted.len(), 2, "solid pair, not dashes");
+    }
+
+    #[test]
     fn delete_selected_point_cascades() {
         let mut app = ViewApp::default();
         app.enter_sketch();

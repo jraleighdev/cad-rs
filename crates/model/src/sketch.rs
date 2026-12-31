@@ -450,13 +450,6 @@ impl Sketch {
         }
     }
 
-    /// Remove an entity (or a bare point) plus everything that only existed
-    /// to support it: dependent entities, referenced points, and constraints
-    /// referencing removed geometry.
-    ///
-    /// Semantics: deleting an entity takes its referenced points with it;
-    /// deleting a point takes entities through it, but their other endpoints
-    /// survive (they may be independently drawn points).
     /// Flag or unflag an entity as construction geometry (insert or
     /// remove; the caller passes a real entity id).
     pub fn toggle_construction(&mut self, entity_id: u32) {
@@ -469,6 +462,13 @@ impl Sketch {
         self.construction.contains(&entity_id)
     }
 
+    /// Remove an entity (or a bare point) plus everything that only existed
+    /// to support it: dependent entities, referenced points, and constraints
+    /// referencing removed geometry.
+    ///
+    /// Semantics: deleting an entity takes its referenced points with it;
+    /// deleting a point takes entities through it, but their other endpoints
+    /// survive (they may be independently drawn points).
     pub fn remove_entity(&mut self, id: u32) {
         let mut dead_points: Vec<u32> = Vec::new();
         let mut removed_entities: Vec<u32> = Vec::new();
