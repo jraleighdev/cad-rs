@@ -1228,7 +1228,10 @@ impl ViewApp {
                 // A just-loaded file holds no unsaved changes.
                 self.part_dirty = false;
             }
-            Err(e) => eprintln!("Open failed: {e}"),
+            Err(e) => {
+                self.status_hint =
+                    Some((StatusSeverity::Error, format!("open failed: {e}")));
+            }
         }
     }
 
@@ -4428,6 +4431,31 @@ mod tests {
         // A dimension click near the midpoint resolves to a real point or
         // nothing — never a phantom midpoint.
         assert_eq!(app.nearby_point((25.0, 1.0), &[]), None);
+    }
+
+    #[test]
+    fn open_failure_leaves_sketch_and_shows_status() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(1.0, 2.0);
+        let before_points = app.sketch.points.len();
+        let path = std::env::temp_dir().join(format!("cadrs-openfail-{}.cadrs", std::process::id()));
+        std::fs::write(&path, "{\"cadrs_version\": 2}").unwrap();
+        app.open_from_path(path.clone());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(app.sketch.points.len(), before_points, "sketch untouched");
+        assert!(
+            app.sketch.points.iter().any(|p| p.id == a),
+            "the drawn point survives"
+        );
+        assert!(
+            matches!(
+                app.status_hint,
+                Some((StatusSeverity::Error, ref msg)) if msg.contains("version")
+            ),
+            "failure surfaced on the status line"
+        );
+        assert_eq!(app.file_path, None, "not adopted as the open file");
     }
 
     #[test]
