@@ -137,6 +137,10 @@ place it; the offset persists in the part file.
   entity is near the dimension line, so the grab just works. Pick shape:
   point-to-segment distance from the press to the dimension line
   (`dist_point_segment` exists), not perpendicular-to-infinite-line.
+- **The label is a grab target too**: the projected label anchor in
+  screen pixels is checked alongside the line — a press within ~12 px of
+  the anchor grabs the dimension (pixel radius because the label lives
+  in screen space; the line stays in plane-mm). Whichever hits first.
 - Grab suppresses box-select and the drop click: a press that grabs a
   dimension does not start a rubber band, and the drag marks
   `drag_moved` so the release neither selects nor clears.
@@ -151,8 +155,6 @@ place it; the offset persists in the part file.
   extend `hover_target`/`Selection`, so `try_select` and box-select
   machinery are untouched); a hovered dimension line renders through the
   `dimension_highlight` pipeline.
-- The label is not a grab target (the dimension line is; it sits within
-  pick radius of the label's anchor anyway).
 
 **Panel offer** — the two-point Distance offer (and the "dist" button)
 carries the default offset 12.0, so panel-created dimensions also start
