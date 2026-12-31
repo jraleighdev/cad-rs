@@ -218,6 +218,14 @@ impl ViewApp {
                         ) <= 8.0)
                             .then_some(i)
                     }
+                    model::SketchConstraint::Diameter { circle, value, angle, .. } => {
+                        let geom = self.diameter_geometry(circle, value, angle)?;
+                        let (pa, pb) = geom.pick;
+                        (dist_point_segment(
+                            cu, cv, pa.0, pa.1, pb.0, pb.1,
+                        ) <= 8.0)
+                            .then_some(i)
+                    }
                     _ => None,
                 },
             )
@@ -292,11 +300,17 @@ impl ViewApp {
                             out.push([w0[0] as f32, w0[1] as f32, w0[2] as f32]);
                             out.push([w1[0] as f32, w1[1] as f32, w1[2] as f32]);
                         };
+                        let mut group: Vec<[f32; 3]> = Vec::new();
                         for seg in &geom.segments {
-                            push_pair(&mut dimensions, *seg);
+                            push_pair(&mut group, *seg);
                         }
                         for (tip, dir) in &geom.arrows {
-                            Self::push_arrowhead(&mut dimensions, &self.sketch.plane, *tip, *dir);
+                            Self::push_arrowhead(&mut group, &self.sketch.plane, *tip, *dir);
+                        }
+                        if hovered_dimension == Some(ci) {
+                            dimensions_highlighted.extend(group);
+                        } else {
+                            dimensions.extend(group);
                         }
                     }
                 }
@@ -1225,24 +1239,36 @@ impl ViewApp {
     fn pointer_move(&mut self, pos: (f64, f64)) {
         if let Some(idx) = self.dimension_dragging {
             self.drag_moved = true;
-            if let Some(model::SketchConstraint::Distance { a, b, .. }) =
-                self.sketch.constraints.get(idx as usize)
-            {
-                let (a, b) = (*a, *b);
-                let (au, av) = self.sketch.point_pos(a);
-                let (bu, bv) = self.sketch.point_pos(b);
-                let len = ((bu - au).powi(2) + (bv - av).powi(2)).sqrt();
-                if len >= 1e-6 {
-                    let (nx, ny) = (-(bv - av) / len, (bu - au) / len);
-                    // Perpendicular projection of the cursor onto the
-                    // normal: the signed offset.
-                    let off = (pos.0 - au) * nx + (pos.1 - av) * ny;
-                    let _ = self.sketch.set_dimension_offset(idx, off);
-                    // Display-only: re-render and mark the document, but
-                    // never re-solve — the geometry must not move.
-                    self.sketch_dirty = true;
-                    self.part_dirty = true;
+            match self.sketch.constraints.get(idx as usize) {
+                Some(model::SketchConstraint::Distance { a, b, .. }) => {
+                    let (a, b) = (*a, *b);
+                    let (au, av) = self.sketch.point_pos(a);
+                    let (bu, bv) = self.sketch.point_pos(b);
+                    let len = ((bu - au).powi(2) + (bv - av).powi(2)).sqrt();
+                    if len >= 1e-6 {
+                        let (nx, ny) = (-(bv - av) / len, (bu - au) / len);
+                        // Perpendicular projection of the cursor onto the
+                        // normal: the signed offset.
+                        let off = (pos.0 - au) * nx + (pos.1 - av) * ny;
+                        let _ = self.sketch.set_dimension_offset(idx, off);
+                        // Display-only: re-render and mark the document, but
+                        // never re-solve — the geometry must not move.
+                        self.sketch_dirty = true;
+                        self.part_dirty = true;
+                    }
                 }
+                Some(model::SketchConstraint::Diameter { circle, .. }) => {
+                    let circle = *circle;
+                    if let Some(((cu, cv), _)) = self.diameter_target(circle) {
+                        // The cursor's angle from the center, normalized.
+                        let angle =
+                            (pos.1 - cv).atan2(pos.0 - cu).to_degrees().rem_euclid(360.0);
+                        let _ = self.sketch.set_dimension_angle(idx, angle);
+                        self.sketch_dirty = true;
+                        self.part_dirty = true;
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -1726,27 +1752,51 @@ impl ViewApp {
         rect: egui::Rect,
     ) -> Option<u32> {
         for (idx, c) in self.sketch.constraints.iter().enumerate() {
-            let model::SketchConstraint::Distance { a, b, offset, .. } = *c else {
-                continue;
-            };
-            let Some((foot_a, foot_b, (nx, ny))) = self.dimension_feet(a, b, offset) else {
-                continue;
-            };
-            if dist_point_segment(
-                plane.0, plane.1, foot_a.0, foot_a.1, foot_b.0, foot_b.1,
-            ) <= 8.0
-            {
-                self.dimension_dragging = Some(idx as u32);
-                return Some(idx as u32);
-            }
-            // Label pick: the projected anchor, in pixels.
-            let mid = ((foot_a.0 + foot_b.0) / 2.0, (foot_a.1 + foot_b.1) / 2.0);
-            let anchor = self.sketch.plane.to_world(mid.0 + nx * 4.0, mid.1 + ny * 4.0);
-            if let Some(sp) = self.project_to_screen(rect, anchor)
-                && ((sp.x - screen.x).powi(2) + (sp.y - screen.y).powi(2)).sqrt() <= 12.0
-            {
-                self.dimension_dragging = Some(idx as u32);
-                return Some(idx as u32);
+            match *c {
+                model::SketchConstraint::Distance { a, b, offset, .. } => {
+                    let Some((foot_a, foot_b, (nx, ny))) = self.dimension_feet(a, b, offset)
+                    else {
+                        continue;
+                    };
+                    if dist_point_segment(
+                        plane.0, plane.1, foot_a.0, foot_a.1, foot_b.0, foot_b.1,
+                    ) <= 8.0
+                    {
+                        self.dimension_dragging = Some(idx as u32);
+                        return Some(idx as u32);
+                    }
+                    // Label pick: the projected anchor, in pixels.
+                    let mid = ((foot_a.0 + foot_b.0) / 2.0, (foot_a.1 + foot_b.1) / 2.0);
+                    let anchor = self.sketch.plane.to_world(mid.0 + nx * 4.0, mid.1 + ny * 4.0);
+                    if let Some(sp) = self.project_to_screen(rect, anchor)
+                        && ((sp.x - screen.x).powi(2) + (sp.y - screen.y).powi(2)).sqrt() <= 12.0
+                    {
+                        self.dimension_dragging = Some(idx as u32);
+                        return Some(idx as u32);
+                    }
+                }
+                model::SketchConstraint::Diameter { circle, value, angle, .. } => {
+                    let Some(geom) = self.diameter_geometry(circle, value, angle) else {
+                        continue;
+                    };
+                    let (pa, pb) = geom.pick;
+                    if dist_point_segment(plane.0, plane.1, pa.0, pa.1, pb.0, pb.1) <= 8.0 {
+                        self.dimension_dragging = Some(idx as u32);
+                        return Some(idx as u32);
+                    }
+                    // Label pick: the projected anchor, in pixels.
+                    let anchor = self.sketch.plane.to_world(
+                        geom.label_anchor.0,
+                        geom.label_anchor.1,
+                    );
+                    if let Some(sp) = self.project_to_screen(rect, anchor)
+                        && ((sp.x - screen.x).powi(2) + (sp.y - screen.y).powi(2)).sqrt() <= 12.0
+                    {
+                        self.dimension_dragging = Some(idx as u32);
+                        return Some(idx as u32);
+                    }
+                }
+                _ => {}
             }
         }
         None
@@ -5294,6 +5344,162 @@ mod tests {
                 && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 40.0).abs() < 1e-9)),
             "label still renders at the center"
         );
+    }
+
+    #[test]
+    fn circle_dim_drag_rotates_only_the_angle() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let circ = app.sketch.add_circle(c, 25.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: circ,
+                value: 50.0,
+                var: None,
+                angle: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let (cx, cy) = app.sketch.point_pos(c);
+        let status_before = app.last_status.clone();
+        app.part_dirty = false;
+
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        app.begin_dimension_drag(egui::Pos2::new(500.0, 500.0), (65.0, 40.0), rect);
+        app.pointer_move((40.0, 65.0)); // 90° from the center
+
+        let model::SketchConstraint::Diameter { angle, .. } = app.sketch.constraints[idx as usize]
+        else {
+            unreachable!()
+        };
+        assert!((angle - 90.0).abs() < 1e-9, "rotated to the cursor's angle");
+        assert_eq!(app.sketch.point_pos(c), (cx, cy), "geometry unmoved");
+        assert_eq!(app.last_status, status_before, "no re-solve");
+        assert!(app.part_dirty, "placement is a document change");
+    }
+
+    #[test]
+    fn angle_drag_normalizes_to_positive_degrees() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let circ = app.sketch.add_circle(c, 25.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: circ,
+                value: 50.0,
+                var: None,
+                angle: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        app.begin_dimension_drag(egui::Pos2::new(500.0, 500.0), (65.0, 40.0), rect);
+        app.pointer_move((40.0, 15.0)); // −90° from the center
+
+        let model::SketchConstraint::Diameter { angle, .. } = app.sketch.constraints[idx as usize]
+        else {
+            unreachable!()
+        };
+        assert!((angle - 270.0).abs() < 1e-9, "normalized into [0, 360)");
+    }
+
+    #[test]
+    fn circle_center_point_wins_over_dim_grab() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let circ = app.sketch.add_circle(c, 25.0);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: circ,
+                value: 50.0,
+                var: None,
+                angle: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        // Press within 8 mm of the center point: point drag wins.
+        app.pointer_press_at((41.0, 41.0), None, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0)));
+        assert_eq!(app.dragging, Some(c));
+        assert_eq!(app.dimension_dragging, None);
+    }
+
+    #[test]
+    fn arc_arrow_grabs_leader() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let s = app.sketch.add_point(65.0, 40.0);
+        let e = app.sketch.add_point(40.0, 65.0);
+        let arc = app.sketch.add_arc(c, s, e);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: arc,
+                value: 50.0,
+                var: None,
+                angle: 90.0,
+            })
+            .unwrap();
+        app.re_solve();
+        // Press on the leader's outer half — the inner half sits within
+        // the arc's end point's pick radius (point picks win by design).
+        app.pointer_press_at((40.0, 74.0), None, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0)));
+        assert_eq!(app.dimension_dragging, Some(idx));
+    }
+
+    #[test]
+    fn circle_dim_label_grab() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let circ = app.sketch.add_circle(c, 25.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: circ,
+                value: 50.0,
+                var: None,
+                angle: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        let anchor = app.dimension_labels()[0].1;
+        let screen = app.project_to_screen(rect, anchor).unwrap();
+        assert_eq!(
+            app.begin_dimension_drag(screen, (200.0, 200.0), rect),
+            Some(idx),
+            "the label grabs"
+        );
+    }
+
+    #[test]
+    fn hovered_circle_dim_highlights() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let circ = app.sketch.add_circle(c, 25.0);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: circ,
+                value: 50.0,
+                var: None,
+                angle: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let geo = app.sketch_segments(Some((65.0, 40.0))); // on the ⌀ line
+        assert!(
+            !geo.dimensions_highlighted.is_empty(),
+            "hovered circle dimension highlights"
+        );
+        let geo = app.sketch_segments(Some((200.0, 200.0)));
+        assert!(geo.dimensions_highlighted.is_empty());
     }
 
     #[test]
