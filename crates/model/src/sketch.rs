@@ -81,6 +81,10 @@ pub enum SketchConstraint {
         /// plain fixed dimension. The solver reads `value` only.
         #[serde(default)]
         var: Option<String>,
+        /// Signed perpendicular placement of the in-canvas dimension
+        /// line, in mm (display-only; 0 = on the measured line).
+        #[serde(default)]
+        offset: f64,
     },
     Diameter {
         circle: u32,
@@ -388,6 +392,26 @@ impl Sketch {
                 var.as_deref()
             }
             _ => None,
+        }
+    }
+
+    /// Set a dimension's in-canvas placement offset by index. Display
+    /// only — the value is untouched.
+    pub fn set_dimension_offset(
+        &mut self,
+        index: u32,
+        offset: f64,
+    ) -> Result<(), SketchError> {
+        let c = self
+            .constraints
+            .get_mut(index as usize)
+            .ok_or(SketchError::UnknownConstraint)?;
+        match c {
+            SketchConstraint::Distance { offset: o, .. } => {
+                *o = offset;
+                Ok(())
+            }
+            _ => Err(SketchError::UnknownConstraint),
         }
     }
 

@@ -14,6 +14,7 @@ fn bound_dimension_roundtrips_through_serde() {
             b,
             value: 50.0,
             var: Some("width".to_string()),
+            offset: 0.0,
         })
         .unwrap();
     let json = serde_json::to_string(&sk).unwrap();
@@ -35,6 +36,7 @@ fn constraint_json_without_var_field_loads_unbound() {
         b,
         value: 50.0,
         var: Some("width".to_string()),
+        offset: 0.0,
     })
     .unwrap();
     let mut json: serde_json::Value = serde_json::to_value(&sk).unwrap();
@@ -58,6 +60,7 @@ fn part_json_without_variables_key_loads_empty_table() {
         b,
         value: 50.0,
         var: None,
+        offset: 0.0,
     });
     let part = Part::from_sketch("bracket", &sk);
     let json = serde_json::to_string_pretty(&part).unwrap();
@@ -89,6 +92,7 @@ fn bind_and_unbind_set_only_the_tag() {
             b,
             value: 50.0,
             var: None,
+            offset: 0.0,
         })
         .unwrap();
 
@@ -119,6 +123,81 @@ fn bind_dimension_rejects_non_dimension_constraints() {
         sk.bind_dimension(idx, Some("width".to_string())),
         Err(SketchError::UnknownConstraint),
         "coincidence is not a dimension"
+    );
+}
+
+#[test]
+fn dimension_offset_serde_defaults_and_roundtrips() {
+    let mut sk = Sketch::on_plane(Plane::XY);
+    let a = sk.add_point(30.0, 30.0);
+    let b = sk.add_point(80.0, 30.0);
+    let _ = sk.add_line(a, b);
+    let _ = sk.add_constraint(SketchConstraint::Distance {
+        a,
+        b,
+        value: 50.0,
+        var: None,
+        offset: 12.0,
+    });
+
+    // Old file: no "offset" key → offset 0.0 (renders as today).
+    let mut old: serde_json::Value = serde_json::to_value(&sk).unwrap();
+    for c in old["constraints"].as_array_mut().unwrap() {
+        if let Some(d) = c.get_mut("Distance").and_then(|d| d.as_object_mut()) {
+            d.remove("offset");
+        }
+    }
+    let back: Sketch = serde_json::from_value(old).unwrap();
+    let model::SketchConstraint::Distance { offset, .. } = &back.constraints[0] else {
+        panic!("dimension constraint");
+    };
+    assert_eq!(*offset, 0.0, "old files load on the line");
+
+    // New file: the offset round-trips.
+    let json = serde_json::to_string(&sk).unwrap();
+    assert!(json.contains("\"offset\":12.0"), "offset rides in the JSON");
+    let back: Sketch = serde_json::from_str(&json).unwrap();
+    let model::SketchConstraint::Distance { offset, .. } = &back.constraints[0] else {
+        panic!("dimension constraint");
+    };
+    assert_eq!(*offset, 12.0);
+}
+
+#[test]
+fn set_dimension_offset_sets_only_the_offset() {
+    let mut sk = Sketch::on_plane(Plane::XY);
+    let a = sk.add_point(30.0, 30.0);
+    let b = sk.add_point(80.0, 30.0);
+    let _ = sk.add_line(a, b);
+    let idx = sk
+        .add_constraint(SketchConstraint::Distance {
+            a,
+            b,
+            value: 50.0,
+            var: None,
+            offset: 0.0,
+        })
+        .unwrap();
+    sk.set_dimension_offset(idx, 12.0).unwrap();
+    let SketchConstraint::Distance { value, offset, .. } = &sk.constraints[0] else {
+        panic!("dimension constraint");
+    };
+    assert_eq!(*offset, 12.0);
+    assert_eq!(*value, 50.0, "value untouched by the offset edit");
+
+    // A value edit leaves the offset alone.
+    sk.set_dimension(idx, 40.0).unwrap();
+    let SketchConstraint::Distance { value, offset, .. } = &sk.constraints[0] else {
+        panic!("dimension constraint");
+    };
+    assert_eq!(*value, 40.0);
+    assert_eq!(*offset, 12.0);
+
+    // Non-dimension constraints refuse.
+    let cidx = sk.add_constraint(SketchConstraint::Coincident { a, b }).unwrap();
+    assert_eq!(
+        sk.set_dimension_offset(cidx, 5.0),
+        Err(SketchError::UnknownConstraint)
     );
 }
 

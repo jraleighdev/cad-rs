@@ -205,13 +205,73 @@ impl ViewApp {
         // Dimension connectors: what each dimension measures, drawn on top.
         for c in &self.sketch.constraints {
             match *c {
-                model::SketchConstraint::Distance { a, b, .. } => {
+                model::SketchConstraint::Distance { a, b, offset, .. } => {
                     let (au, av) = self.sketch.point_pos(a);
                     let (bu, bv) = self.sketch.point_pos(b);
                     let wa = self.sketch.plane.to_world(au, av);
                     let wb = self.sketch.plane.to_world(bu, bv);
-                    dimensions.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
-                    dimensions.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                    let push = |p: (f64, f64), out: &mut Vec<[f32; 3]>| {
+                        let w = self.sketch.plane.to_world(p.0, p.1);
+                        out.push([w[0] as f32, w[1] as f32, w[2] as f32]);
+                    };
+                    if offset.abs() < 1e-9 {
+                        // Old files / unplaced: the plain connector, as today.
+                        dimensions.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                        dimensions.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                        continue;
+                    }
+                    let len = ((bu - au).powi(2) + (bv - av).powi(2)).sqrt();
+                    if len < 1e-6 {
+                        // Degenerate: no direction, no lines — label only.
+                        continue;
+                    }
+                    let (dx, dy) = ((bu - au) / len, (bv - av) / len);
+                    let (nx, ny) = (-dy, dx); // 90° left of the measured direction
+                    let foot_a = (au + nx * offset, av + ny * offset);
+                    let foot_b = (bu + nx * offset, bv + ny * offset);
+                    // Witness lines: point → foot, overshooting 2 mm past.
+                    let overshoot = |p: (f64, f64), foot: (f64, f64)| -> (f64, f64) {
+                        let (fx, fy) = foot;
+                        let (px, py) = p;
+                        let l = ((fx - px).powi(2) + (fy - py).powi(2)).sqrt();
+                        if l < 1e-9 {
+                            foot
+                        } else {
+                            (fx + (fx - px) / l * 2.0, fy + (fy - py) / l * 2.0)
+                        }
+                    };
+                    let tail_a = overshoot((au, av), foot_a);
+                    let tail_b = overshoot((bu, bv), foot_b);
+                    push((au, av), &mut dimensions);
+                    push(tail_a, &mut dimensions);
+                    push((bu, bv), &mut dimensions);
+                    push(tail_b, &mut dimensions);
+                    // Dimension line between the feet.
+                    push(foot_a, &mut dimensions);
+                    push(foot_b, &mut dimensions);
+                    // Arrowheads: two ~4 mm strokes per end, ~30° inward.
+                    for (foot, other) in [(foot_a, foot_b), (foot_b, foot_a)] {
+                        let (ox, oy) = other;
+                        let (fx, fy) = foot;
+                        let l = ((ox - fx).powi(2) + (oy - fy).powi(2)).sqrt();
+                        if l < 1e-9 {
+                            continue;
+                        }
+                        let (ux, uy) = ((ox - fx) / l, (oy - fy) / l);
+                        // Inward = toward the other foot; strokes splay 30°.
+                        let (sx, sy) = (ux * 4.0, uy * 4.0);
+                        for sign in [-1.0, 1.0] {
+                            // Rotate the inward stroke ±30°.
+                            let cos = 30f64.to_radians().cos();
+                            let sin = 30f64.to_radians().sin() * sign;
+                            let (rx, ry) = (
+                                sx * cos - sy * sin,
+                                sx * sin + sy * cos,
+                            );
+                            push((fx + rx, fy + ry), &mut dimensions);
+                            push((fx, fy), &mut dimensions);
+                        }
+                    }
                 }
                 model::SketchConstraint::Diameter { circle, .. } => {
                     // Radius line along +u: center to the circle's edge.
@@ -945,6 +1005,7 @@ impl ViewApp {
             b,
             value,
             var: None,
+            offset: 12.0,
         });
         self.re_solve();
         // Set after re_solve: the solve clears the hint.
@@ -1303,6 +1364,7 @@ impl ViewApp {
                     b,
                     value: ((bu - au).powi(2) + (bv - av).powi(2)).sqrt(),
                     var: None,
+                    offset: 12.0,
                 },
             ];
         }
@@ -1387,6 +1449,7 @@ impl ViewApp {
                     b,
                     value: ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt(),
                     var: None,
+                    offset: 12.0,
                 }
             }
             Selection::Circle(id) => {
@@ -1441,19 +1504,29 @@ impl ViewApp {
         let mut labels = Vec::new();
         for c in &self.sketch.constraints {
             match *c {
-                model::SketchConstraint::Distance { a, b, value, .. } => {
+                model::SketchConstraint::Distance { a, b, value, offset, .. } => {
                     let (au, av) = self.sketch.point_pos(a);
                     let (bu, bv) = self.sketch.point_pos(b);
                     let wa = self.sketch.plane.to_world(au, av);
                     let wb = self.sketch.plane.to_world(bu, bv);
-                    labels.push((
-                        format!("{value:.1}"),
-                        [
-                            (wa[0] + wb[0]) / 2.0,
-                            (wa[1] + wb[1]) / 2.0,
-                            (wa[2] + wb[2]) / 2.0,
-                        ],
-                    ));
+                    let len = ((bu - au).powi(2) + (bv - av).powi(2)).sqrt();
+                    let anchor = if offset.abs() < 1e-9 || len < 1e-6 {
+                        // On the line (old files) or degenerate: as today.
+                        [(wa[0] + wb[0]) / 2.0, (wa[1] + wb[1]) / 2.0, (wa[2] + wb[2]) / 2.0]
+                    } else {
+                        let (dx, dy) = ((bu - au) / len, (bv - av) / len);
+                        let (nx, ny) = (-dy, dx);
+                        let foot_a = (au + nx * offset, av + ny * offset);
+                        let foot_b = (bu + nx * offset, bv + ny * offset);
+                        let mid = (
+                            (foot_a.0 + foot_b.0) / 2.0,
+                            (foot_a.1 + foot_b.1) / 2.0,
+                        );
+                        // Push the label 4 mm further off the line.
+                        let w = self.sketch.plane.to_world(mid.0 + nx * 4.0, mid.1 + ny * 4.0);
+                        [w[0], w[1], w[2]]
+                    };
+                    labels.push((format!("{value:.1}"), anchor));
                 }
                 model::SketchConstraint::Diameter { circle, value, .. } => {
                     if let Some(((cu, cv), r)) = self.diameter_target(circle) {
@@ -2487,7 +2560,7 @@ mod tests {
                 let b = app.sketch.add_point(50.0, 0.0);
                 let _ = app.sketch.add_line(a, b);
                 app.sketch
-                    .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+                    .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
                     .unwrap();
                 app.re_solve();
                 app
@@ -2569,7 +2642,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
         // Applying a variable that doesn't exist yet creates it at the value.
@@ -2588,7 +2661,7 @@ mod tests {
         let _ = app.sketch.add_line(c, d);
         let idx2 = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a: c, b: d, value: 40.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a: c, b: d, value: 40.0, var: None, offset: 0.0 })
             .unwrap();
         app.sketch.bind_dimension(idx2, Some("width".to_string())).unwrap();
         assert_eq!(app.apply_variable("width", 25.0), 2);
@@ -2610,7 +2683,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None, offset: 0.0 })
             .unwrap();
         app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
         app.variables.push(model::Variable {
@@ -2643,7 +2716,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None, offset: 0.0 })
             .unwrap();
         app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
         app.variables.push(model::Variable {
@@ -2669,7 +2742,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None, offset: 0.0 })
             .unwrap();
         app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
         app.variables.push(model::Variable {
@@ -2723,7 +2796,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         // Typing a new name creates the variable at the dimension's current value.
         assert!(app.bind_by_name(idx, "width").is_ok());
@@ -2742,7 +2815,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 10.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 10.0, var: None, offset: 0.0 })
             .unwrap();
         app.variables.push(model::Variable {
             name: "width".to_string(),
@@ -2768,7 +2841,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
         app.variables.push(model::Variable {
@@ -2794,7 +2867,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
         app.variables.push(model::Variable {
@@ -2816,7 +2889,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         // "inf" parses as a number but is not finite — it must not become
         // a dimension value; it takes the name path instead.
@@ -2856,7 +2929,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         app.sketch.bind_dimension(idx, Some("width".to_string())).unwrap();
         assert!(app.bind_by_name(idx, "55").is_ok());
@@ -2876,7 +2949,7 @@ mod tests {
         let _ = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         assert!(app.bind_by_name(idx, "   ").is_err());
         assert_eq!(app.sketch.dimension_var(idx), None, "tag unchanged");
@@ -2899,11 +2972,11 @@ mod tests {
         let _ = app.sketch.add_line(c, d);
         let i1 = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 40.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 40.0, var: None, offset: 0.0 })
             .unwrap();
         let i2 = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a: c, b: d, value: 40.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a: c, b: d, value: 40.0, var: None, offset: 0.0 })
             .unwrap();
         app.sketch.bind_dimension(i1, Some("width".to_string())).unwrap();
         app.sketch.bind_dimension(i2, Some("width".to_string())).unwrap();
@@ -4118,7 +4191,7 @@ mod tests {
             .filter(|c| matches!(c, model::SketchConstraint::Distance { .. }))
             .collect();
         assert_eq!(dists.len(), 1, "exactly one Distance was added");
-        let model::SketchConstraint::Distance { a: pa, b: pb, value, var } = dists[0] else {
+        let model::SketchConstraint::Distance { a: pa, b: pb, value, var, .. } = dists[0] else {
             unreachable!()
         };
         assert_eq!(
@@ -4240,7 +4313,7 @@ mod tests {
         let b = app.sketch.add_point(80.0, 30.0);
         let _l = app.sketch.add_line(a, b);
         app.sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         app.re_solve();
         let dims = app.sketch_segments(None).dimensions;
@@ -4268,7 +4341,7 @@ mod tests {
         let _l = app.sketch.add_line(a, b);
         let idx = app
             .sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         app.re_solve();
         // Edit the dimension: the solver moves the points, the connector
@@ -4315,7 +4388,7 @@ mod tests {
         let b = app.sketch.add_point(80.0, 30.0);
         let _l = app.sketch.add_line(a, b);
         app.sketch
-            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None })
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
             .unwrap();
         let c = app.sketch.add_point(40.0, 40.0);
         let _circ = app.sketch.add_circle(c, 25.0);
@@ -4400,6 +4473,145 @@ mod tests {
         assert!(
             app.overlay_upload_needed(),
             "holding the first point re-uploads the overlay per frame"
+        );
+    }
+
+    #[test]
+    fn dimension_offset_renders_witness_lines() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
+        // Dimension line parallel to the measurement, at n·12 (n = +y).
+        assert!(dims.contains(&v(30.0, 42.0)) && dims.contains(&v(80.0, 42.0)));
+        // Witness lines: from each point, past its foot by 2 mm.
+        assert!(dims.contains(&v(30.0, 30.0)) && dims.contains(&v(30.0, 44.0)));
+        assert!(dims.contains(&v(80.0, 30.0)) && dims.contains(&v(80.0, 44.0)));
+        // Arrowhead strokes exist near the feet (geometry left to the builder).
+        assert!(
+            dims.len() >= 10,
+            "arrowheads add strokes beyond line+witness: {}",
+            dims.len()
+        );
+    }
+
+    #[test]
+    fn offset0_renders_as_today() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        assert_eq!(
+            dims.len(),
+            2,
+            "offset 0 is exactly the plain connector (old-file promise)"
+        );
+        let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
+        assert!(dims.contains(&v(30.0, 30.0)) && dims.contains(&v(80.0, 30.0)));
+    }
+
+    #[test]
+    fn offset_follows_rotated_direction() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        // Rotate the measured direction to +y: the offset stays
+        // perpendicular to the CURRENT direction.
+        app.sketch.set_point_pos(a, 30.0, 30.0);
+        app.sketch.set_point_pos(b, 30.0, 80.0);
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
+        // n = (−1, 0) for a→b along +y: dimension line at x = 30 − 12.
+        assert!(dims.contains(&v(18.0, 30.0)) && dims.contains(&v(18.0, 80.0)));
+    }
+
+    #[test]
+    fn dimension_label_anchor_clears_the_line() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let labels = app.dimension_labels();
+        // Midpoint of the dimension line (55, 42) pushed 4 mm along n.
+        assert!(
+            labels.iter().any(|(t, w)| t == "50.0"
+                && ((w[0] - 55.0).abs() < 1e-9 && (w[1] - 46.0).abs() < 1e-9)),
+            "label rides the dimension line, clear of it: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn degenerate_offset_renders_finite() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(60.0, 40.0);
+        let b = app.sketch.add_point(60.0, 40.0); // same position
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        assert!(
+            dims.iter().all(|p| p.iter().all(|v| v.is_finite())),
+            "degenerate geometry stays finite: {dims:?}"
+        );
+        assert!(
+            app.dimension_labels().iter().any(|(t, _)| t == "50.0"),
+            "label still renders at the point"
         );
     }
 
