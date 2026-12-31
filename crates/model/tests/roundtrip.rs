@@ -6,7 +6,7 @@ fn dimension_moves_line_endpoint() {
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(50.0, 0.0);
     let _line = sk.add_line(a, b);
-    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None })
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
         .unwrap();
     assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
     let (ax, ay) = sk.point_pos(a);
@@ -22,7 +22,7 @@ fn coincident_merges_position() {
     let b = sk.add_point(30.0, 30.0);
     let origin = sk.origin_point();
     sk.add_constraint(SketchConstraint::Coincident { a, b }).unwrap();
-    sk.add_constraint(SketchConstraint::Distance { a: origin, b: a, value: 40.0, var: None })
+    sk.add_constraint(SketchConstraint::Distance { a: origin, b: a, value: 40.0, var: None, offset: 0.0 })
         .unwrap();
     assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
     assert_eq!(sk.point_pos(a), sk.point_pos(b));
@@ -47,9 +47,9 @@ fn inconsistent_reports_failing_indexes() {
     let mut sk = Sketch::new();
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(50.0, 0.0);
-    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None })
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
         .unwrap();
-    sk.add_constraint(SketchConstraint::Distance { a, b, value: 40.0, var: None })
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 40.0, var: None, offset: 0.0 })
         .unwrap();
     let status = sk.solve();
     assert!(!matches!(status, SolveStatus::SolvedOk { .. }));
@@ -64,10 +64,10 @@ fn consistent_solve_clears_failures() {
     let mut sk = Sketch::new();
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(50.0, 0.0);
-    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None })
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
         .unwrap();
     sk.solve();
-    sk.add_constraint(SketchConstraint::Distance { a, b, value: 40.0, var: None })
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 40.0, var: None, offset: 0.0 })
         .unwrap();
     sk.solve();
     sk.remove_constraint(1);
@@ -88,7 +88,7 @@ fn yz_plane_solves_dimension_and_maps_world() {
     let mut sk = Sketch::on_plane(model::Plane::YZ);
     let a = sk.add_point(5.0, 0.0);
     let b = sk.add_point(20.0, 0.0);
-    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None })
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
         .unwrap();
     assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
     let (au, av) = sk.point_pos(a);
@@ -104,7 +104,7 @@ fn xz_plane_solves_dimension_and_maps_world() {
     let mut sk = Sketch::on_plane(model::Plane::XZ);
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(40.0, 0.0);
-    sk.add_constraint(SketchConstraint::Distance { a, b, value: 40.0, var: None })
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 40.0, var: None, offset: 0.0 })
         .unwrap();
     assert!(matches!(sk.solve(), SolveStatus::SolvedOk { .. }));
     // u→world x, v→world z.
@@ -154,7 +154,7 @@ fn edit_dimension_resolves() {
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(50.0, 0.0);
     let idx = sk
-        .add_constraint(SketchConstraint::Distance { a, b, value: 50.0, var: None })
+        .add_constraint(SketchConstraint::Distance { a, b, value: 50.0, var: None, offset: 0.0 })
         .unwrap();
     sk.solve();
     sk.set_dimension(idx, 30.0).unwrap();
@@ -171,7 +171,7 @@ fn remove_constraint_unconstrains() {
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(50.0, 0.0);
     let idx = sk
-        .add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None })
+        .add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
         .unwrap();
     sk.solve();
     sk.remove_constraint(idx);
@@ -185,7 +185,7 @@ fn delete_line_removes_points_and_constraints() {
     let b = sk.add_point(50.0, 0.0);
     let line = sk.add_line(a, b);
     let idx = sk
-        .add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None })
+        .add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
         .unwrap();
     sk.remove_entity(line);
     assert_eq!(sk.entities.len(), 0);
@@ -222,7 +222,7 @@ fn drag_moves_point_under_constraints() {
     let mut sk = Sketch::new();
     let a = sk.add_point(0.0, 0.0);
     let b = sk.add_point(50.0, 0.0);
-    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None })
+    sk.add_constraint(SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
         .unwrap();
     sk.solve();
     // Drag A to (100, 0): the solver must keep |A−B| == 30 while following.
