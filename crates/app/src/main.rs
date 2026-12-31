@@ -71,6 +71,8 @@ struct ViewApp {
     drag_moved: bool,
     /// In-progress Dimension tool: the first clicked point (None until then).
     dimension_first: Option<u32>,
+    /// Dimension placement drag: the grabbed constraint's index.
+    dimension_dragging: Option<u32>,
     was_primary_down: bool,
     /// Whether the current primary drag started inside the viewport —
     /// drags that started on panels (resize handles, tree rows) must not
@@ -116,6 +118,7 @@ impl Default for ViewApp {
             tool: Tool::default(),
             sketch: model::Sketch::default(),
             dimension_first: None,
+            dimension_dragging: None,
             variables: Vec::new(),
             status_hint: None,
             // First-frame overlay upload: the sketch_dirty gate in ui()
@@ -201,9 +204,26 @@ impl ViewApp {
         let mut segs = Vec::new();
         let mut highlighted: Vec<[f32; 3]> = Vec::new();
         let mut dimensions: Vec<[f32; 3]> = Vec::new();
+        let mut dimensions_highlighted: Vec<[f32; 3]> = Vec::new();
 
         // Dimension connectors: what each dimension measures, drawn on top.
-        for c in &self.sketch.constraints {
+        // The dimension under the cursor highlights (lighter violet).
+        let hovered_dimension = cursor.and_then(|(cu, cv)| {
+            self.sketch.constraints.iter().enumerate().find_map(
+                |(i, c)| match *c {
+                    model::SketchConstraint::Distance { a, b, offset, .. } => {
+                        let (foot_a, foot_b, _) = self.dimension_feet(a, b, offset)?;
+                        (dist_point_segment(
+                            cu, cv, foot_a.0, foot_a.1, foot_b.0, foot_b.1,
+                        ) <= 8.0)
+                            .then_some(i)
+                    }
+                    _ => None,
+                },
+            )
+        });
+        for (ci, c) in self.sketch.constraints.iter().enumerate() {
+            let mut group: Vec<[f32; 3]> = Vec::new();
             match *c {
                 model::SketchConstraint::Distance { a, b, offset, .. } => {
                     let (au, av) = self.sketch.point_pos(a);
@@ -216,61 +236,58 @@ impl ViewApp {
                     };
                     if offset.abs() < 1e-9 {
                         // Old files / unplaced: the plain connector, as today.
-                        dimensions.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
-                        dimensions.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
-                        continue;
-                    }
-                    let len = ((bu - au).powi(2) + (bv - av).powi(2)).sqrt();
-                    if len < 1e-6 {
-                        // Degenerate: no direction, no lines — label only.
-                        continue;
-                    }
-                    let (dx, dy) = ((bu - au) / len, (bv - av) / len);
-                    let (nx, ny) = (-dy, dx); // 90° left of the measured direction
-                    let foot_a = (au + nx * offset, av + ny * offset);
-                    let foot_b = (bu + nx * offset, bv + ny * offset);
-                    // Witness lines: point → foot, overshooting 2 mm past.
-                    let overshoot = |p: (f64, f64), foot: (f64, f64)| -> (f64, f64) {
-                        let (fx, fy) = foot;
-                        let (px, py) = p;
-                        let l = ((fx - px).powi(2) + (fy - py).powi(2)).sqrt();
-                        if l < 1e-9 {
-                            foot
-                        } else {
-                            (fx + (fx - px) / l * 2.0, fy + (fy - py) / l * 2.0)
-                        }
-                    };
-                    let tail_a = overshoot((au, av), foot_a);
-                    let tail_b = overshoot((bu, bv), foot_b);
-                    push((au, av), &mut dimensions);
-                    push(tail_a, &mut dimensions);
-                    push((bu, bv), &mut dimensions);
-                    push(tail_b, &mut dimensions);
-                    // Dimension line between the feet.
-                    push(foot_a, &mut dimensions);
-                    push(foot_b, &mut dimensions);
-                    // Arrowheads: two ~4 mm strokes per end, ~30° inward.
-                    for (foot, other) in [(foot_a, foot_b), (foot_b, foot_a)] {
-                        let (ox, oy) = other;
-                        let (fx, fy) = foot;
-                        let l = ((ox - fx).powi(2) + (oy - fy).powi(2)).sqrt();
-                        if l < 1e-9 {
+                        group.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                        group.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                    } else {
+                        let Some((foot_a, foot_b, _)) = self.dimension_feet(a, b, offset) else {
+                            // Degenerate: no direction, no lines — label only.
+                            dimensions.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
                             continue;
+                        };
+                        // Witness lines: point → foot, overshooting 2 mm past.
+                        let overshoot = |p: (f64, f64), foot: (f64, f64)| -> (f64, f64) {
+                            let (fx, fy) = foot;
+                            let (px, py) = p;
+                            let l = ((fx - px).powi(2) + (fy - py).powi(2)).sqrt();
+                            if l < 1e-9 {
+                                foot
+                            } else {
+                                (fx + (fx - px) / l * 2.0, fy + (fy - py) / l * 2.0)
+                            }
+                        };
+                        let tail_a = overshoot((au, av), foot_a);
+                        let tail_b = overshoot((bu, bv), foot_b);
+                        push((au, av), &mut group);
+                        push(tail_a, &mut group);
+                        push((bu, bv), &mut group);
+                        push(tail_b, &mut group);
+                        // Dimension line between the feet.
+                        push(foot_a, &mut group);
+                        push(foot_b, &mut group);
+                        // Arrowheads: two ~4 mm strokes per end, ~30° inward.
+                        for (foot, other) in [(foot_a, foot_b), (foot_b, foot_a)] {
+                            let (ox, oy) = other;
+                            let (fx, fy) = foot;
+                            let l = ((ox - fx).powi(2) + (oy - fy).powi(2)).sqrt();
+                            if l < 1e-9 {
+                                continue;
+                            }
+                            let (ux, uy) = ((ox - fx) / l, (oy - fy) / l);
+                            // Inward = toward the other foot; strokes splay 30°.
+                            let (sx, sy) = (ux * 4.0, uy * 4.0);
+                            for sign in [-1.0, 1.0] {
+                                let cos = 30f64.to_radians().cos();
+                                let sin = 30f64.to_radians().sin() * sign;
+                                let (rx, ry) = (sx * cos - sy * sin, sx * sin + sy * cos);
+                                push((fx + rx, fy + ry), &mut group);
+                                push((fx, fy), &mut group);
+                            }
                         }
-                        let (ux, uy) = ((ox - fx) / l, (oy - fy) / l);
-                        // Inward = toward the other foot; strokes splay 30°.
-                        let (sx, sy) = (ux * 4.0, uy * 4.0);
-                        for sign in [-1.0, 1.0] {
-                            // Rotate the inward stroke ±30°.
-                            let cos = 30f64.to_radians().cos();
-                            let sin = 30f64.to_radians().sin() * sign;
-                            let (rx, ry) = (
-                                sx * cos - sy * sin,
-                                sx * sin + sy * cos,
-                            );
-                            push((fx + rx, fy + ry), &mut dimensions);
-                            push((fx, fy), &mut dimensions);
-                        }
+                    }
+                    if hovered_dimension == Some(ci) {
+                        dimensions_highlighted.extend(group);
+                    } else {
+                        dimensions.extend(group);
                     }
                 }
                 model::SketchConstraint::Diameter { circle, .. } => {
@@ -474,6 +491,7 @@ impl ViewApp {
             normal: segs,
             highlighted,
             dimensions,
+            dimensions_highlighted,
         }
     }
 
@@ -651,6 +669,7 @@ impl ViewApp {
         self.arc_base = (0, 0);
         self.sketch_last_point = None;
         self.dimension_first = None;
+        self.dimension_dragging = None;
         self.selected.clear();
         self.hover = None;
         self.box_select = None;
@@ -1018,6 +1037,7 @@ impl ViewApp {
         self.tool = Tool::None;
         self.sketch_last_point = None;
         self.dimension_first = None;
+        self.dimension_dragging = None;
         self.selected.clear();
         self.hover = None;
         self.box_select = None;
@@ -1053,6 +1073,8 @@ impl ViewApp {
                 self.sketch = part.into_first_sketch().unwrap_or_default();
                 self.tool = Tool::None;
                 self.sketch_last_point = None;
+                self.dimension_first = None;
+                self.dimension_dragging = None;
                 self.selected.clear();
                 self.hover = None;
                 self.last_status = None;
@@ -1126,8 +1148,18 @@ impl ViewApp {
                 let (x, y) = self.sketch.point_pos(*id);
                 ((x - pos.0).powi(2) + (y - pos.1).powi(2)) as i64
             });
-        self.drag_moved = self.dragging.is_some() || self.box_select.is_some();
-        if self.dragging.is_none() && self.hover_target(pos).is_none() {
+        // Dimension grab is the fallback: only when no point drag starts.
+        if self.dragging.is_none() {
+            // The test double has no screen context: line pick only (the
+            // label pick rides on the ui() press path's real projection).
+            let rect = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1000.0, 1000.0),
+            );
+            self.begin_dimension_drag(egui::Pos2::new(f32::NAN, f32::NAN), pos, rect);
+        }
+        self.drag_moved = self.dragging.is_some() || self.box_select.is_some() || self.dimension_dragging.is_some();
+        if self.dragging.is_none() && self.dimension_dragging.is_none() && self.hover_target(pos).is_none() {
             self.box_select = Some((pos, pos));
         }
         // The selection is NOT cleared on press: a press near a point is
@@ -1135,8 +1167,32 @@ impl ViewApp {
         // movement instead (see pointer_move).
     }
 
-    /// Pointer motion: point-drag re-solves live; box drag extends the box.
+    /// Pointer motion: point-drag re-solves live; box drag extends the box;
+    /// a dimension drag re-places the dimension (display-only).
     fn pointer_move(&mut self, pos: (f64, f64)) {
+        if let Some(idx) = self.dimension_dragging {
+            self.drag_moved = true;
+            if let Some(model::SketchConstraint::Distance { a, b, .. }) =
+                self.sketch.constraints.get(idx as usize)
+            {
+                let (a, b) = (*a, *b);
+                let (au, av) = self.sketch.point_pos(a);
+                let (bu, bv) = self.sketch.point_pos(b);
+                let len = ((bu - au).powi(2) + (bv - av).powi(2)).sqrt();
+                if len >= 1e-6 {
+                    let (nx, ny) = (-(bv - av) / len, (bu - au) / len);
+                    // Perpendicular projection of the cursor onto the
+                    // normal: the signed offset.
+                    let off = (pos.0 - au) * nx + (pos.1 - av) * ny;
+                    let _ = self.sketch.set_dimension_offset(idx, off);
+                    // Display-only: re-render and mark the document, but
+                    // never re-solve — the geometry must not move.
+                    self.sketch_dirty = true;
+                    self.part_dirty = true;
+                }
+            }
+            return;
+        }
         if let Some(id) = self.dragging {
             if !self.drag_moved && !self.selected.contains(&Selection::Point(id)) {
                 // A drag that starts moving selects the dragged point,
@@ -1170,6 +1226,7 @@ impl ViewApp {
     #[cfg(test)] // ui() inlines the drag/box end; tests exercise this state machine
     fn pointer_release(&mut self) {
         self.dragging = None;
+        self.dimension_dragging = None;
         if let Some((start, end)) = self.box_select.take() {
             // A box that never moved is just an empty click — deselect.
             if self.drag_moved {
@@ -1493,6 +1550,63 @@ impl ViewApp {
                     ));
                 }
                 _ => {}
+            }
+        }
+        None
+    }
+
+    /// Feet of a Distance dimension's witness lines: None when the offset
+    /// is 0 (on-line rendering) or the measured line is degenerate.
+    /// Returns (foot_a, foot_b, (nx, ny)) — the plane-space feet and the
+    /// unit normal (rotate the measured direction 90° left).
+    fn dimension_feet(&self, a: u32, b: u32, offset: f64) -> Option<Feet> {
+        if offset.abs() < 1e-9 {
+            return None;
+        }
+        let (au, av) = self.sketch.point_pos(a);
+        let (bu, bv) = self.sketch.point_pos(b);
+        let len = ((bu - au).powi(2) + (bv - av).powi(2)).sqrt();
+        if len < 1e-6 {
+            return None;
+        }
+        let (dx, dy) = ((bu - au) / len, (bv - av) / len);
+        let (nx, ny) = (-dy, dx);
+        Some(((au + nx * offset, av + ny * offset), (bu + nx * offset, bv + ny * offset), (nx, ny)))
+    }
+
+    /// The constraint index whose dimension line or label sits at the
+    /// press — the fallback grab after entity/point picks. The line pick
+    /// is plane-mm point-to-segment; the label pick is screen pixels off
+    /// the projected anchor. Offset-0 dimensions never grab (they sit on
+    /// their geometry; old files stay selectable).
+    fn begin_dimension_drag(
+        &mut self,
+        screen: egui::Pos2,
+        plane: (f64, f64),
+        rect: egui::Rect,
+    ) -> Option<u32> {
+        for (idx, c) in self.sketch.constraints.iter().enumerate() {
+            let model::SketchConstraint::Distance { a, b, offset, .. } = *c else {
+                continue;
+            };
+            let Some((foot_a, foot_b, (nx, ny))) = self.dimension_feet(a, b, offset) else {
+                continue;
+            };
+            if dist_point_segment(
+                plane.0, plane.1, foot_a.0, foot_a.1, foot_b.0, foot_b.1,
+            ) <= 8.0
+            {
+                self.dimension_dragging = Some(idx as u32);
+                return Some(idx as u32);
+            }
+            // Label pick: the projected anchor, in pixels.
+            let mid = ((foot_a.0 + foot_b.0) / 2.0, (foot_a.1 + foot_b.1) / 2.0);
+            let anchor = self.sketch.plane.to_world(mid.0 + nx * 4.0, mid.1 + ny * 4.0);
+            if let Some(sp) = self.project_to_screen(rect, anchor)
+                && ((sp.x - screen.x).powi(2) + (sp.y - screen.y).powi(2)).sqrt() <= 12.0
+            {
+                self.dimension_dragging = Some(idx as u32);
+                return Some(idx as u32);
             }
         }
         None
@@ -2052,12 +2166,17 @@ impl ViewApp {
 
 /// Overlay geometry split by render color: normal sketch lines and the
 /// highlighted (selected) subset.
+/// Plane-space feet + normal of a Distance dimension's witness lines.
+type Feet = ((f64, f64), (f64, f64), (f64, f64));
+
 struct OverlayGeometry {
     normal: Vec<[f32; 3]>,
     highlighted: Vec<[f32; 3]>,
     /// Dimension connectors (Distance/Diameter), drawn on top in their
     /// own color.
     dimensions: Vec<[f32; 3]>,
+    /// The hovered dimension's connectors (lighter violet).
+    dimensions_highlighted: Vec<[f32; 3]>,
 }
 
 /// The three origin planes as render geometry: (fill triangles, edge
@@ -2471,7 +2590,8 @@ impl eframe::App for ViewApp {
         if self.overlay_upload_needed() {
             let geo = self.sketch_segments(cursor_plane);
             self.viewport.set_sketch(geo.normal, geo.highlighted);
-            self.viewport.set_dimension_overlay(geo.dimensions);
+            self.viewport
+                .set_dimension_overlay(geo.dimensions, geo.dimensions_highlighted);
             self.sketch_dirty = false;
         }
 
@@ -4613,6 +4733,205 @@ mod tests {
             app.dimension_labels().iter().any(|(t, _)| t == "50.0"),
             "label still renders at the point"
         );
+    }
+
+    #[test]
+    fn point_drag_still_wins_over_dimension_grab() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 4.0, // near the line, near the point
+            })
+            .unwrap();
+        app.re_solve();
+        app.pointer_press((31.0, 31.0)); // near point a
+        assert_eq!(app.dragging, Some(a), "point drag still wins");
+        assert_eq!(app.dimension_dragging, None);
+        let _ = idx;
+    }
+
+    #[test]
+    fn dimension_grab_as_fallback() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        // Press on the dimension line (55, 42), far from any point/entity.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        let grabbed = app.begin_dimension_drag(egui::Pos2::new(500.0, 500.0), (55.0, 42.0), rect);
+        assert_eq!(grabbed, Some(idx), "the dimension line grabs");
+        assert_eq!(app.dimension_dragging, Some(idx));
+        assert!(app.box_select.is_none(), "no rubber band on a grab");
+    }
+
+    #[test]
+    fn dimension_drag_moves_only_the_dimension() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let (ax, ay) = app.sketch.point_pos(a);
+        let (bx, by) = app.sketch.point_pos(b);
+        let status_before = app.last_status.clone();
+        app.part_dirty = false;
+
+        app.begin_dimension_drag(egui::Pos2::new(500.0, 500.0), (55.0, 42.0), egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0)));
+        app.pointer_move((55.0, 70.0)); // 28 mm off the line
+
+        let model::SketchConstraint::Distance { offset, .. } = app.sketch.constraints[idx as usize] else {
+            unreachable!()
+        };
+        assert!((offset - 40.0).abs() < 1e-9, "offset = cursor y − A.y = 40");
+        assert_eq!(app.sketch.point_pos(a), (ax, ay), "geometry unmoved");
+        assert_eq!(app.sketch.point_pos(b), (bx, by), "geometry unmoved");
+        assert_eq!(app.last_status, status_before, "no re-solve");
+        assert!(app.part_dirty, "placement is a document change");
+    }
+
+    #[test]
+    fn dimension_grab_suppresses_drop_click() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        app.begin_dimension_drag(egui::Pos2::new(500.0, 500.0), (55.0, 42.0), egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0)));
+        // Release without moving: no selection, no click routed.
+        app.pointer_release();
+        assert!(app.selected.is_empty(), "the drop never selects");
+        assert_eq!(app.dimension_dragging, None, "the drag ends");
+    }
+
+    #[test]
+    fn offset0_grab_yields_to_entities() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        // The dimension line sits on the geometry: never grabs.
+        assert_eq!(
+            app.begin_dimension_drag(egui::Pos2::new(500.0, 500.0), (55.0, 30.0), rect),
+            None,
+            "old files stay selectable"
+        );
+    }
+
+    #[test]
+    fn label_grab_by_screen_pixel() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        // The label anchor's own projection, with the line far away.
+        let anchor = app.dimension_labels()[0].1;
+        let screen = app.project_to_screen(rect, anchor).unwrap();
+        // A plane press that is NOT near the dimension line.
+        let far_plane = (200.0, 200.0);
+        assert_eq!(
+            app.begin_dimension_drag(screen, far_plane, rect),
+            Some(idx),
+            "grabbing the label moves the dimension"
+        );
+    }
+
+    #[test]
+    fn hovered_dimension_highlights() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        // Cursor on the dimension line → its segments highlight.
+        let geo = app.sketch_segments(Some((55.0, 42.0)));
+        assert!(
+            !geo.dimensions_highlighted.is_empty(),
+            "hovered dimension highlights"
+        );
+        assert!(
+            geo.dimensions.is_empty(),
+            "a hovered dimension renders entirely in the highlight channel"
+        );
+        // Cursor far away → nothing highlighted.
+        let geo = app.sketch_segments(Some((200.0, 200.0)));
+        assert!(geo.dimensions_highlighted.is_empty());
     }
 
     #[test]

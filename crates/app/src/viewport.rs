@@ -86,6 +86,9 @@ pub struct ViewportState {
     dimension_pipeline: wgpu::RenderPipeline,
     dimension_vb: wgpu::Buffer,
     dimension_count: u32,
+    dimension_highlight_pipeline: wgpu::RenderPipeline,
+    dimension_highlight_vb: wgpu::Buffer,
+    dimension_highlight_count: u32,
     plane_pipeline: wgpu::RenderPipeline,
     plane_edge_pipeline: wgpu::RenderPipeline,
     plane_vb: wgpu::Buffer,
@@ -239,6 +242,16 @@ impl ViewportState {
             wgpu::CompareFunction::Always,
         );
 
+        let dimension_highlight_pipeline = make_line_pipeline(device,
+            render_state,
+            &shader,
+            &pipeline_layout,
+            depth_format,
+            "dimension highlight pipeline",
+            "fs_dimension_highlight",
+            wgpu::CompareFunction::Always,
+        );
+
         // Plane fills: translucent triangles, depth-tested against the solid
         // (no depth write) so a part occludes the planes behind it.
         let plane_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -308,6 +321,7 @@ impl ViewportState {
             highlight_pipeline,
             hover_pipeline,
             dimension_pipeline,
+            dimension_highlight_pipeline,
             plane_pipeline,
             plane_edge_pipeline,
             bind_group,
@@ -329,6 +343,8 @@ impl ViewportState {
             hover_count: 0,
             dimension_vb: empty.clone(),
             dimension_count: 0,
+            dimension_highlight_vb: empty.clone(),
+            dimension_highlight_count: 0,
             uploaded_version: 0,
         }
     }
@@ -396,13 +412,20 @@ impl ViewportState {
         self.hover_count = segments.len() as u32;
     }
 
-    fn upload_dimension(&mut self, device: &wgpu::Device, segments: &[[f32; 3]]) {
+    fn upload_dimension(&mut self, device: &wgpu::Device, segments: &[[f32; 3]], highlighted: &[[f32; 3]]) {
         self.dimension_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("dimension vb"),
             contents: bytemuck::cast_slice(segments),
             usage: wgpu::BufferUsages::VERTEX,
         });
         self.dimension_count = segments.len() as u32;
+        self.dimension_highlight_vb =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("dimension highlight vb"),
+                contents: bytemuck::cast_slice(highlighted),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        self.dimension_highlight_count = highlighted.len() as u32;
     }
 
     fn upload_planes(&mut self, device: &wgpu::Device, fills: &[[f32; 3]], edges: &[[f32; 3]]) {
@@ -519,6 +542,11 @@ impl CallbackTrait for PaintJob {
             render_pass.set_vertex_buffer(0, state.dimension_vb.slice(..));
             render_pass.draw(0..state.dimension_count, 0..1);
         }
+        if state.dimension_highlight_count > 0 {
+            render_pass.set_pipeline(&state.dimension_highlight_pipeline);
+            render_pass.set_vertex_buffer(0, state.dimension_highlight_vb.slice(..));
+            render_pass.draw(0..state.dimension_highlight_count, 0..1);
+        }
     }
 }
 
@@ -588,6 +616,11 @@ fn fs_dimension(_in: LineOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_dimension_highlight(_in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.80, 0.50, 1.0, 1.0); // lighter violet — hovered dimension
+}
+
+@fragment
 fn fs_plane(_in: LineOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.82, 0.82, 0.82, 0.5); // translucent fill
 }
@@ -612,6 +645,7 @@ pub struct Viewport {
     pending_highlight: Option<Arc<Vec<[f32; 3]>>>,
     pending_hover: Option<Arc<Vec<[f32; 3]>>>,
     pending_dimension: Option<Arc<Vec<[f32; 3]>>>,
+    pending_dimension_highlight: Option<Arc<Vec<[f32; 3]>>>,
     pending_planes: Option<PlanePair>,
     sketch_version: u64,
     /// Whether GPU state has been registered with the egui_wgpu renderer.
@@ -649,8 +683,13 @@ impl Viewport {
     }
 
     /// Swap in the dimension overlay (world-space line-list segments).
-    pub fn set_dimension_overlay(&mut self, segments: Vec<[f32; 3]>) {
+    pub fn set_dimension_overlay(
+        &mut self,
+        segments: Vec<[f32; 3]>,
+        highlighted: Vec<[f32; 3]>,
+    ) {
         self.pending_dimension = Some(Arc::new(segments));
+        self.pending_dimension_highlight = Some(Arc::new(highlighted));
         self.sketch_version += 1;
     }
 
@@ -715,7 +754,8 @@ impl Viewport {
                 state.upload_hover(&render_state.device, &hv);
             }
             if let Some(dm) = self.pending_dimension.take() {
-                state.upload_dimension(&render_state.device, &dm);
+                let hl = self.pending_dimension_highlight.take().unwrap_or_default();
+                state.upload_dimension(&render_state.device, &dm, &hl);
             }
         }
         let view_proj = (camera.projection(rect.aspect_ratio()) * camera.view()).to_cols_array_2d();
