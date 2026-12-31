@@ -240,8 +240,9 @@ impl ViewApp {
                         group.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
                     } else {
                         let Some((foot_a, foot_b, _)) = self.dimension_feet(a, b, offset) else {
-                            // Degenerate: no direction, no lines — label only.
-                            dimensions.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                            // Degenerate: no direction, no lines — the label
+                            // alone marks the point (a lone vertex would
+                            // corrupt the LineList pairing).
                             continue;
                         };
                         // Witness lines: point → foot, overshooting 2 mm past.
@@ -625,6 +626,7 @@ impl ViewApp {
         self.arc_start = None;
         self.arc_base = (0, 0);
         self.dimension_first = None;
+        self.dimension_dragging = None;
     }
 
     fn cancel_tool(&mut self) {
@@ -1120,6 +1122,9 @@ impl ViewApp {
 
     /// Delete the selected entity and everything only it supported.
     fn delete_selected(&mut self) {
+        // A delete shifts constraint indices — a grab would write the
+        // offset into the wrong constraint.
+        self.dimension_dragging = None;
         for sel in self.selected.drain(..) {
             match sel {
                 Selection::Line(id)
@@ -1133,7 +1138,27 @@ impl ViewApp {
 
     /// Press in sketch mode with no tool: grab a point (8 mm) to drag, or
     /// start a rubber-band selection box on empty space.
+    /// Whether pointer movement drives a gesture this frame (point drag,
+    /// box select, or dimension placement).
+    fn pointer_move_gate_active(&self) -> bool {
+        self.dragging.is_some() || self.box_select.is_some() || self.dimension_dragging.is_some()
+    }
+
+    /// Press (test entry): no screen context, so the label pick is off.
+    #[cfg(test)]
     fn pointer_press(&mut self, pos: (f64, f64)) {
+        self.pointer_press_at(pos, None, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 1000.0)));
+    }
+
+    /// Press: point drag first; a dimension grab (line or, with a real
+    /// screen position, its label) is the fallback; box-select only when
+    /// nothing grabbed.
+    fn pointer_press_at(
+        &mut self,
+        pos: (f64, f64),
+        screen: Option<egui::Pos2>,
+        rect: egui::Rect,
+    ) {
         const GRAB: f64 = 8.0; // mm — matches the hover radius
         self.dragging = self
             .sketch
@@ -1150,16 +1175,19 @@ impl ViewApp {
             });
         // Dimension grab is the fallback: only when no point drag starts.
         if self.dragging.is_none() {
-            // The test double has no screen context: line pick only (the
-            // label pick rides on the ui() press path's real projection).
-            let rect = egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::Vec2::new(1000.0, 1000.0),
+            self.begin_dimension_drag(
+                screen.unwrap_or(egui::Pos2::new(f32::NAN, f32::NAN)),
+                pos,
+                rect,
             );
-            self.begin_dimension_drag(egui::Pos2::new(f32::NAN, f32::NAN), pos, rect);
         }
-        self.drag_moved = self.dragging.is_some() || self.box_select.is_some() || self.dimension_dragging.is_some();
-        if self.dragging.is_none() && self.dimension_dragging.is_none() && self.hover_target(pos).is_none() {
+        self.drag_moved = self.dragging.is_some()
+            || self.box_select.is_some()
+            || self.dimension_dragging.is_some();
+        if self.dragging.is_none()
+            && self.dimension_dragging.is_none()
+            && self.hover_target(pos).is_none()
+        {
             self.box_select = Some((pos, pos));
         }
         // The selection is NOT cleared on press: a press near a point is
@@ -1223,19 +1251,23 @@ impl ViewApp {
     }
 
     /// Pointer release: finishes a point drag or a box selection.
-    #[cfg(test)] // ui() inlines the drag/box end; tests exercise this state machine
-    fn pointer_release(&mut self) {
+    /// Release: point drag and dimension drag end; a box selects (its end
+    /// corner is the projected release position) or, unmoved, deselects.
+    /// A grab owns the gesture — the drop never routes a click.
+    fn pointer_release(&mut self, end: Option<(f64, f64)>) {
+        let grabbed = self.dimension_dragging.take().is_some();
         self.dragging = None;
-        self.dimension_dragging = None;
-        if let Some((start, end)) = self.box_select.take() {
+        if let Some((start, stored_end)) = self.box_select.take() {
             // A box that never moved is just an empty click — deselect.
             if self.drag_moved {
-                self.box_select(start, end);
+                self.box_select(start, end.unwrap_or(stored_end));
             } else {
                 self.selected.clear();
             }
             self.drag_moved = false;
             self.sketch_dirty = true;
+        } else if grabbed {
+            self.drag_moved = false;
         }
     }
 
@@ -2538,34 +2570,28 @@ impl eframe::App for ViewApp {
         // that param marked dragged; release ends the drag. Box release is
         // separate — a box never sets `dragging`.
         if self.mode == Mode::Sketch && self.tool == Tool::None {
-            if press_started && let Some(plane_pos) = cursor_plane {
-                self.pointer_press(plane_pos);
+            if press_started
+                && let Some(plane_pos) = cursor_plane
+            {
+                self.pointer_press_at(plane_pos, viewport.hover_pos(), rect);
             }
-            if (self.dragging.is_some() || self.box_select.is_some())
+            if self.pointer_move_gate_active()
                 && let Some(plane_pos) = cursor_plane
             {
                 self.pointer_move(plane_pos);
             }
             if released {
-                if self.dragging.take().is_some() {
-                    self.drag_moved = false;
-                } else if let Some((start, _)) = self.box_select.take() {
-                    // The release position is the final box corner; a
-                    // zero-area box (plain click) selects nothing.
-                    let end = release_screen
-                        .and_then(|sp| {
-                            let ndc = glam::Vec2::new(
-                                2.0 * (sp.x - rect.left()) / rect.width() - 1.0,
-                                1.0 - 2.0 * (sp.y - rect.top()) / rect.height(),
-                            );
-                            let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
-                            ray_plane_uv(origin, dir, self.sketch.plane)
-                        })
-                        .unwrap_or(start);
-                    self.box_select(start, end);
-                    self.drag_moved = false;
-                    self.sketch_dirty = true;
-                }
+                // The release position is the box's final corner (a
+                // zero-area box is a plain click and selects nothing).
+                let end = release_screen.and_then(|sp| {
+                    let ndc = glam::Vec2::new(
+                        2.0 * (sp.x - rect.left()) / rect.width() - 1.0,
+                        1.0 - 2.0 * (sp.y - rect.top()) / rect.height(),
+                    );
+                    let (origin, dir) = self.camera.view_ray(ndc, rect.aspect_ratio());
+                    ray_plane_uv(origin, dir, self.sketch.plane)
+                });
+                self.pointer_release(end);
             }
         }
 
@@ -3881,7 +3907,7 @@ mod tests {
         // press near it (starts a drag grab), release without moving,
         // then the click fires.
         app.pointer_press((50.0, 0.0));
-        app.pointer_release();
+        app.pointer_release(None);
         app.click((50.0, 0.0), true);
         assert_eq!(
             app.selected.len(),
@@ -4201,14 +4227,14 @@ mod tests {
         // Box covering only the first line (corners clear of the hover radius).
         app.pointer_press((-10.0, -10.0));
         app.pointer_move((55.0, 5.0));
-        app.pointer_release();
+        app.pointer_release(None);
         assert!(app.selected.contains(&Selection::Line(l1)));
         assert!(!app.selected.contains(&Selection::Line(l2)));
 
         // Box covering both lines: both selected.
         app.pointer_press((-10.0, -10.0));
         app.pointer_move((55.0, 45.0));
-        app.pointer_release();
+        app.pointer_release(None);
         assert!(app.selected.contains(&Selection::Line(l1)));
         assert!(app.selected.contains(&Selection::Line(l2)));
     }
@@ -4226,7 +4252,7 @@ mod tests {
         app.pointer_move((30.0, 0.0));
         assert_eq!(app.sketch.point_pos(a).0, 30.0);
         // Release ends the drag.
-        app.pointer_release();
+        app.pointer_release(None);
         assert_eq!(app.dragging, None);
     }
     #[test]
@@ -4239,7 +4265,7 @@ mod tests {
         app.tool = Tool::None;
         app.pointer_press((0.0, 0.0));
         app.pointer_move((20.0, 0.0));
-        app.pointer_release();
+        app.pointer_release(None);
         // A drag must not be treated as a click on the line.
         assert!(app.selected.is_empty());
     }
@@ -4840,7 +4866,7 @@ mod tests {
         app.re_solve();
         app.begin_dimension_drag(egui::Pos2::new(500.0, 500.0), (55.0, 42.0), egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0)));
         // Release without moving: no selection, no click routed.
-        app.pointer_release();
+        app.pointer_release(None);
         assert!(app.selected.is_empty(), "the drop never selects");
         assert_eq!(app.dimension_dragging, None, "the drag ends");
     }
@@ -4932,6 +4958,82 @@ mod tests {
         // Cursor far away → nothing highlighted.
         let geo = app.sketch_segments(Some((200.0, 200.0)));
         assert!(geo.dimensions_highlighted.is_empty());
+    }
+
+    #[test]
+    fn pointer_move_gate_includes_dimension_drag() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        assert!(!app.pointer_move_gate_active(), "idle");
+        app.begin_dimension_drag(egui::Pos2::new(500.0, 500.0), (55.0, 42.0), rect);
+        assert!(
+            app.pointer_move_gate_active(),
+            "a dimension drag must reach pointer_move in the real app"
+        );
+    }
+
+    #[test]
+    fn release_clears_dimension_drag_state() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        app.begin_dimension_drag(egui::Pos2::new(500.0, 500.0), (55.0, 42.0), rect);
+        app.pointer_release(None);
+        assert_eq!(app.dimension_dragging, None, "release ends the drag");
+        assert!(!app.drag_moved, "stale drag_moved must not eat later clicks");
+    }
+
+    #[test]
+    fn label_grab_through_pointer_press() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(30.0, 30.0);
+        let b = app.sketch.add_point(80.0, 30.0);
+        let _l = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance {
+                a,
+                b,
+                value: 50.0,
+                var: None,
+                offset: 12.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 800.0));
+        let anchor = app.dimension_labels()[0].1;
+        let screen = app.project_to_screen(rect, anchor).unwrap();
+        // The production press path carries the real screen position.
+        app.pointer_press_at((200.0, 200.0), Some(screen), rect);
+        assert_eq!(app.dimension_dragging, Some(idx));
     }
 
     #[test]
