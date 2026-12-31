@@ -31,7 +31,7 @@
 
 **Files:**
 - Create: `crates/app/src/settings.rs`
-- Modify: `crates/app/src/main.rs` (add `mod settings;`), `crates/app/Cargo.toml` (add `serde = { workspace = true }`, `serde_json = { workspace = true }`)
+- Modify: `crates/app/src/main.rs` (add `mod settings;`), `crates/app/Cargo.toml` (add `serde = { version = "1", features = ["derive"] }`, `serde_json = "1"` — declared per-crate in this workspace, as model does)
 
 **Interfaces:**
 - Consumes: serde (already a dependency via eframe/egui? — serde with `derive` is in the workspace; if `crates/app` lacks a direct serde dependency, add it).
