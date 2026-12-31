@@ -29,9 +29,21 @@ persistent.
   dragging rotates it around the center (the cursor's angle from the
   center). The angle is stored on the constraint and round-trips through
   `.cadrs` like the Distance offset does. For arcs, the attach angle
-  clamps into the arc's sweep so the arrow always lands on the arc.
+  clamps into the arc's sweep so the arrow always lands on the arc; the
+  clamped angle θ′ drives the whole rendering (attach point, leader,
+  arrow, label anchor) — the leader never detaches from the attach
+  point.
 - Hover highlight and grab priority reuse the placement machinery
-  (entity/point picks first, dimension grab as fallback).
+  (point picks first, dimension grab as fallback); **hover uses the same
+  pick rules as the grab** (line + label) — one rule for every
+  dimension, linear included.
+- On press, point picks come first; a dimension grab is the fallback.
+  Entity selection is a click-time behavior and is suppressed for the
+  press that grabbed a dimension (the grab-wins call) — so pressing near
+  an arc's arrow rotates the leader rather than selecting the arc, and
+  pressing near a circle's center point drags the point (the center is a
+  real, draggable point; the dimension line is grabbable along its two
+  outer halves and via the label).
 
 ## Non-goals (this change)
 
@@ -96,24 +108,35 @@ persistent.
 **Rendering — `crates/app/src/main.rs` (`sketch_segments`, `dimension_labels`)**
 
 - Geometry helper `diameter_target(circle) -> Option<((cu, cv), r)>`
-  already resolves circles and arcs (center + radius); reuse.
+  already resolves circles and arcs (center + radius); reuse. The
+  arrowhead strokes — inline in the Distance arm today — get extracted
+  into a small `push_arrowhead(segs, tip, direction)` helper used by
+  both arms.
 - **Circle (angle θ):** attach points at center + r·(cos θ, sin θ) and
   center − r·(cos θ, sin θ); segment between them; arrowheads at both
   attach points pointing outward along the line (two ~4 mm strokes, ~30°
-  to the line — the existing arrowhead helper). Label anchor: attach
-  point + 4 mm further along the line direction (outside the circle).
+  to the line). Label anchor: attach point + 4 mm further along the line
+  direction (outside the circle).
 - **Arc (angle θ):** attach point at center + r·(cos θ, sin θ), **clamped
   into the arc's sweep** (the arc's start/end angles from `arc_points`;
-  if θ falls outside the sweep, clamp to the nearer sweep end). Leader:
-  from attach_point_outward = center + (r + 10 mm)·(cos θ, sin θ) down to
-  the attach point; arrowhead at the attach point pointing inward.
-  Label anchor: just past the outer end of the leader (+2 mm), text
-  `R{value/2:.1}`.
+  if θ falls outside the sweep, clamp to the nearer sweep end — exact
+  ties go to the sweep's end angle). The clamped angle θ′ drives the
+  whole rendering. Leader: from center + (r + 10 mm)·(cos θ′, sin θ′)
+  down to the attach point; arrowhead at the attach point pointing
+  inward. Label anchor: just past the outer end of the leader (+2 mm),
+  text `R{value/2:.1}`.
+- New constraints start at angle 0.0 (serde default; consistent story).
 - Old files (angle 0): the circle line points along +u — same
   information as today's radius line, now placed outside per the
   approved approach. **This intentionally changes how old Diameter dims
   look** (they gain the outside placement); flagged in the approaches.
-- Degenerate circle (radius 0): no line, label at the center.
+- Degenerate circle or arc (radius 0): no line, label at the center.
+- The panel's constraint list keeps its "⌀" label for all Diameter
+  constraints (it names the constraint type; the canvas shows R for
+  arcs).
+- Compile ripple: all `Diameter { … }` literal sites gain `angle: 0.0`
+  (serde defaults cover old files, not struct literals); the arc label
+  test's "⌀50.0" becomes "R25.0".
 
 **Interaction — `crates/app/src/main.rs`**
 
