@@ -105,8 +105,13 @@ place it; the offset persists in the part file.
 
 - Direction `d = normalize(b − a)`; normal `n = (−d.y, d.x)` (rotate 90°,
   consistent left-hand side for positive offsets).
+- **Offset 0 renders exactly as today**: plain connector between the two
+  points, label at the connector midpoint — no witness lines, no
+  arrowheads, no label push. This is what keeps the old-files promise
+  literal (old files carry offset 0). Non-zero offsets get the full
+  treatment below.
 - Witness lines: A → A + n·o (overshoot 2 mm past the foot, standard),
-  B → B + n·o. Skipped when o == 0 (feet coincide with the points).
+  B → B + n·o.
 - Dimension line: (A + n·o) → (B + n·o), with arrowheads at both ends
   (two short strokes per end angled ~30° inward, ~4 mm).
 - Degenerate measured line (a and b coincide within 1e-6): no witness or
@@ -114,25 +119,51 @@ place it; the offset persists in the part file.
 - Label anchor: midpoint of the dimension line, pushed a further 4 mm
   along n, so the text sits clear of the line.
 - The Dimension tool's rubber-band preview (violet) is unchanged.
+- Hover highlight: a dedicated `dimension_highlight` pipeline + buffer
+  (lighter violet), mirroring the dimension channel — the highlight
+  channel cannot be reused (the dimension pipeline draws last, opaque,
+  so it would repaint over anything the highlight channel drew).
 
 **Interaction — `crates/app/src/main.rs`**
 
 - `ViewApp.dimension_dragging: Option<u32>` (constraint index), cleared
   by the same tool-state clearers (`arm_tool`, `cancel_tool`,
-  `new_part`) and on load.
-- Grab (press): before point-drag picking, find the Distance constraint
-  whose *dimension line* (the offset line, not the witness lines) is
-  within 8 mm of the press; grab it. Rationale: the dimension channel
-  draws on top, so what's drawn on top is grabbed first. Point
-  drag-to-solve is unchanged for every press not near a dimension line
-  (pinned by test).
-- Drag (`pointer_move` while grabbing): `offset = dot(cursor − A, n)`
-  using the constraint's current points; set it via
-  `set_dimension_offset`, mark `sketch_dirty` (re-render), mark
-  `part_dirty` (document change). No `re_solve` — display-only.
+  `new_part`) and by `open_from_path` (which also clears the existing
+  drag states).
+- Grab (press): entity/point picks come **first**; a dimension grab is
+  the fallback when nothing else is within 8 mm. This keeps old files
+  (offset 0, dimension line coincident with the geometry) selectable
+  exactly as today — and for off-line dimensions (the normal case) no
+  entity is near the dimension line, so the grab just works. Pick shape:
+  point-to-segment distance from the press to the dimension line
+  (`dist_point_segment` exists), not perpendicular-to-infinite-line.
+- Grab suppresses box-select and the drop click: a press that grabs a
+  dimension does not start a rubber band, and the drag marks
+  `drag_moved` so the release neither selects nor clears.
+- Drag (`pointer_move` while grabbing — the move gate checks
+  `dimension_dragging` too): `offset = dot(cursor − A, n)` using the
+  constraint's current points; set it via `set_dimension_offset`, mark
+  `sketch_dirty` (which alone re-opens the upload gate — no extra gate
+  clause), mark `part_dirty` (document change). No `re_solve` —
+  display-only.
 - Release: clear `dimension_dragging`.
-- Hover: a dimension line under the cursor highlights (the channel's
-  highlight state) so the grab target is visible before pressing.
+- Hover: a separate dimension-hover check (contained — it does not
+  extend `hover_target`/`Selection`, so `try_select` and box-select
+  machinery are untouched); a hovered dimension line renders through the
+  `dimension_highlight` pipeline.
+- The label is not a grab target (the dimension line is; it sits within
+  pick radius of the label's anchor anyway).
+
+**Panel offer** — the two-point Distance offer (and the "dist" button)
+carries the default offset 12.0, so panel-created dimensions also start
+off the line, same as tool-created ones.
+
+**Compile fallout (bead 1 enumerates)** — `Distance` gains a field:
+the destructure in the panel row (`Distance { a: pa, b: pb, value, var }`)
+needs `..`; constructions at `add_distance_dimension`,
+`constraints_for_selection`'s two-point offer, `add_dimension_to_selection`,
+and every fixture in `crates/model/tests/{part_file,roundtrip,variables}.rs`
+gain `offset: 0.0` (tests) / `12.0` (user-created dimensions).
 
 **Persistence**
 
@@ -156,8 +187,6 @@ place it; the offset persists in the part file.
 
 - Exact arrowhead geometry (angle/length) — small and visual.
 - Exact default offset value (12 mm) and label clearance (4 mm).
-- Whether hover highlight needs a new channel or reuses the highlight
-  channel (visual call; the dimension channel draws last either way).
 - Test placement per existing patterns (model serde tests in
   `crates/model/tests/`, interaction tests in `main.rs`'s module).
 
