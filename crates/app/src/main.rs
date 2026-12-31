@@ -103,7 +103,7 @@ struct ViewApp {
     variables: Vec<model::Variable>,
     /// Transient user-facing hint (a refusal message); cleared by the
     /// next solve.
-    status_hint: Option<String>,
+    status_hint: Option<(StatusSeverity, String)>,
 }
 
 impl Default for ViewApp {
@@ -904,7 +904,7 @@ impl ViewApp {
                 match (self.dimension_first, self.nearby_point(pos, &[])) {
                     (None, Some(a)) => self.dimension_first = Some(a),
                     (Some(_), Some(b)) if Some(b) == self.dimension_first => {
-                        self.status_hint = Some("same point twice — pick a second point".to_string());
+                        self.status_hint = Some((StatusSeverity::Warning, "same point twice — pick a second point".to_string()));
                     }
                     (Some(a), Some(b)) => {
                         self.add_distance_dimension(a, b);
@@ -912,13 +912,31 @@ impl ViewApp {
                         self.arm_tool(Tool::None);
                     }
                     (None, None) => {
-                        self.status_hint = Some("click on a point to start the dimension".to_string());
+                        self.status_hint = Some((StatusSeverity::Warning, "click on a point to start the dimension".to_string()));
                     }
                     (Some(_), None) => {
-                        self.status_hint = Some("click on a second point to finish the dimension".to_string());
+                        self.status_hint = Some((StatusSeverity::Warning, "click on a second point to finish the dimension".to_string()));
                     }
                 }
             }
+        }
+    }
+
+    /// The status line's message and severity: a transient hint wins, then
+    /// an armed tool's instruction, then the solve status.
+    fn status_display(&self) -> (StatusSeverity, String) {
+        if let Some((sev, text)) = &self.status_hint {
+            return (*sev, text.clone());
+        }
+        if let Some(text) = tool_armed_hint(self.tool) {
+            return (StatusSeverity::Info, text.to_string());
+        }
+        match self.last_status {
+            Some(model::SolveStatus::SolvedOk { .. })
+            | Some(model::SolveStatus::RedundantOk) => {
+                (StatusSeverity::Success, status_text(self.last_status))
+            }
+            _ => (StatusSeverity::Error, status_text(self.last_status)),
         }
     }
 
@@ -931,11 +949,12 @@ impl ViewApp {
         self.status_hint = match self.last_status {
             Some(model::SolveStatus::SolvedOk { .. })
             | Some(model::SolveStatus::RedundantOk) => None,
-            _ => Some(
+            _ => Some((
+                StatusSeverity::Error,
                 "that value breaks the sketch — the ⚠-marked constraint \
                  can't be satisfied; the sketch kept its shape"
                     .to_string(),
-            ),
+            )),
         };
         self.sketch_dirty = true;
         self.part_dirty = true;
@@ -973,17 +992,17 @@ impl ViewApp {
         let new = new.trim();
         if new.is_empty() {
             let msg = "variable name cannot be empty".to_string();
-            self.status_hint = Some(msg.clone());
+            self.status_hint = Some((StatusSeverity::Warning, msg.clone()));
             return Err(msg);
         }
         if self.variables.iter().any(|v| v.name == new) {
             let msg = format!("variable '{new}' already exists");
-            self.status_hint = Some(msg.clone());
+            self.status_hint = Some((StatusSeverity::Warning, msg.clone()));
             return Err(msg);
         }
         let Some(row) = self.variables.iter_mut().find(|v| v.name == old) else {
             let msg = format!("variable '{old}' does not exist");
-            self.status_hint = Some(msg.clone());
+            self.status_hint = Some((StatusSeverity::Warning, msg.clone()));
             return Err(msg);
         };
         row.name = new.to_string();
@@ -1026,7 +1045,7 @@ impl ViewApp {
                 self.re_solve();
                 return Ok(());
             }
-            self.status_hint = Some("name cannot be empty".to_string());
+            self.status_hint = Some((StatusSeverity::Warning, "name cannot be empty".to_string()));
             return Err("variable name cannot be empty".to_string());
         }
         // Committing the name that is already there is nothing to do —
@@ -1081,7 +1100,7 @@ impl ViewApp {
         });
         self.re_solve();
         // Set after re_solve: the solve clears the hint.
-        self.status_hint = Some(format!("Distance added: {value:.1}"));
+        self.status_hint = Some((StatusSeverity::Success, format!("Distance added: {value:.1}")));
     }
 
     /// Blank part: fresh sketch, no file path, back to "Untitled".
@@ -2099,19 +2118,12 @@ impl ViewApp {
                 }
             }
             // Solve status: always visible, regardless of mode.
-            let text = self
-                .status_hint
-                .clone()
-                .or_else(|| tool_armed_hint(self.tool).map(str::to_string))
-                .unwrap_or_else(|| status_text(self.last_status));
+            let (sev, text) = self.status_display();
             if !text.is_empty() {
                 ui.separator();
-                let warn = text.starts_with('!');
-                ui.label(egui::RichText::new(text).color(if warn {
-                    egui::Color32::from_rgb(255, 140, 60)
-                } else {
-                    egui::Color32::from_rgb(120, 220, 160)
-                }));
+                ui.label(
+                    egui::RichText::new(text).color(severity_color(sev)),
+                );
             }
         });
     }
@@ -2438,6 +2450,29 @@ fn tool_armed_hint(tool: Tool) -> Option<&'static str> {
     match tool {
         Tool::Dimension => Some("click two points to dimension"),
         _ => None,
+    }
+}
+
+/// How prominent a status-line message is; decides its color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusSeverity {
+    /// Neutral instruction (e.g. an armed tool's next step).
+    Info,
+    /// Something worked (solve OK, dimension added).
+    Success,
+    /// The action was refused or ineffective (blank name, same point twice).
+    Warning,
+    /// The edit broke the sketch (solver failure).
+    Error,
+}
+
+/// The message palette (requester-defined): Info/Success green,
+/// Warning yellow, Error/Failure red.
+fn severity_color(sev: StatusSeverity) -> egui::Color32 {
+    match sev {
+        StatusSeverity::Info | StatusSeverity::Success => egui::Color32::from_rgb(120, 220, 160),
+        StatusSeverity::Warning => egui::Color32::from_rgb(235, 200, 80),
+        StatusSeverity::Error => egui::Color32::from_rgb(235, 90, 90),
     }
 }
 
@@ -5651,6 +5686,51 @@ mod tests {
             "the status explains what broke: {:?}",
             app.status_hint
         );
+    }
+
+    #[test]
+    fn status_display_maps_severities() {
+        // The message color system: Info/Success green, Warning yellow,
+        // Error/Failure red — severity is decided by the source.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        // A clean solve is Success.
+        app.re_solve();
+        let (sev, _) = app.status_display();
+        assert!(matches!(sev, StatusSeverity::Success));
+        // An armed tool's instruction is Info.
+        app.arm_tool(Tool::Dimension);
+        let (sev, text) = app.status_display();
+        assert!(matches!(sev, StatusSeverity::Info));
+        assert!(text.contains("click two points"));
+        app.arm_tool(Tool::None);
+        // A refusal (typing a blank name) is Warning.
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None, offset: 0.0 })
+            .unwrap();
+        let _ = app.bind_by_name(idx, "   ");
+        let (sev, _) = app.status_display();
+        assert!(matches!(sev, StatusSeverity::Warning));
+        // A value that breaks the sketch is Error: pin the pair with a
+        // second Distance demanding 50, then demand 10 — inconsistent.
+        app.sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None, offset: 0.0 })
+            .unwrap();
+        let _ = app.sketch.set_dimension(idx, 10.0);
+        app.re_solve();
+        let (sev, text) = app.status_display();
+        assert!(matches!(sev, StatusSeverity::Error), "got {sev:?}");
+        assert!(text.contains("breaks the sketch"));
+        // "Distance added" is Success.
+        app.re_solve(); // clears the failure hint
+        app.add_distance_dimension(a, b);
+        let (sev, text) = app.status_display();
+        assert!(matches!(sev, StatusSeverity::Success), "got {sev:?}");
+        assert!(text.contains("Distance added"));
     }
 
     #[test]
