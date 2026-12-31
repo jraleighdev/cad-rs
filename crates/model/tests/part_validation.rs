@@ -121,6 +121,20 @@ fn circle_and_arc_references_are_checked() {
 }
 
 #[test]
+fn horizontal_on_circle_is_rejected() {
+    // add_constraint enforces entity *type*, not just existence — a
+    // loaded file must meet the same bar or the solver aborts (SIGABRT
+    // reproduced by the reviewer).
+    let mut sk = valid_sketch();
+    sk.entities.push(SketchEntity::Circle { id: 201, center: 110, radius_param: 10, dist_entity: 11 });
+    sk.constraints.push(SketchConstraint::Horizontal { line: 201 });
+    assert!(sk.validate().unwrap_err().contains("201"));
+    let mut sk2 = valid_sketch();
+    sk2.constraints.push(SketchConstraint::Diameter { circle: 200, value: 5.0, var: None, angle: 0.0 });
+    assert!(sk2.validate().unwrap_err().contains("200"));
+}
+
+#[test]
 fn newer_version_with_garbage_body_reports_version() {
     let path = temp_file("v2");
     std::fs::write(&path, r#"{"cadrs_version": 2, "body_not": ["compatible"]}"#).unwrap();

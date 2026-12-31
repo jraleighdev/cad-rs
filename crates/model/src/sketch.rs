@@ -860,7 +860,16 @@ impl SketchData {
             }
         }
 
-        let known_entity = |v: u32| entity_ids.contains(&v);
+        let is_line = |v: u32| {
+            self.entities
+                .iter()
+                .any(|e| matches!(e, SketchEntity::Line { id, .. } if *id == v))
+        };
+        let is_round = |v: u32| {
+            self.entities.iter().any(|e| {
+                matches!(e, SketchEntity::Circle { id, .. } | SketchEntity::Arc { id, .. } if *id == v)
+            })
+        };
         for (i, c) in self.constraints.iter().enumerate() {
             let fail = |kind: &str, v: u32| -> Result<(), String> {
                 Err(format!("constraint {i} references missing {kind} {v}"))
@@ -875,12 +884,13 @@ impl SketchData {
                     }
                 }
                 SketchConstraint::Diameter { circle, .. } => {
-                    if !known_entity(circle) {
+                    // Same type bar as add_constraint: a circle or an arc.
+                    if !is_round(circle) {
                         fail("entity", circle)?;
                     }
                 }
                 SketchConstraint::Horizontal { line } | SketchConstraint::Vertical { line } => {
-                    if !known_entity(line) {
+                    if !is_line(line) {
                         fail("entity", line)?;
                     }
                 }
@@ -890,7 +900,7 @@ impl SketchData {
                 | SketchConstraint::Angle { a, b, .. }
                 | SketchConstraint::Tangent { a, b } => {
                     for e in [a, b] {
-                        if !known_entity(e) {
+                        if !is_line(e) {
                             fail("entity", e)?;
                         }
                     }
@@ -898,9 +908,11 @@ impl SketchData {
                 SketchConstraint::Midpoint { point, line } => {
                     // The origin is never a placeable midpoint point.
                     if point == ORIGIN_POINT || !known_point(point) {
-                        fail("point", point)?;
+                        return Err(format!(
+                            "constraint {i} cannot use the origin as a midpoint point"
+                        ));
                     }
-                    if !known_entity(line) {
+                    if !is_line(line) {
                         fail("entity", line)?;
                     }
                 }
