@@ -103,6 +103,9 @@ pub enum SketchConstraint {
     EqualLength { a: u32, b: u32 },
     Angle { a: u32, b: u32, degrees: f64 },
     Tangent { a: u32, b: u32 },
+    /// `point` is pinned to the midpoint of `line` (solver-enforced; the
+    /// point tracks the line). `point` is never the origin.
+    Midpoint { point: u32, line: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +354,16 @@ impl Sketch {
                     return Err(SketchError::UnknownEntity);
                 }
             }
+            SketchConstraint::Midpoint { point, line } => {
+                // The origin is refused as the point — a 3-D anchor is
+                // not a placeable sketch point.
+                if point == ORIGIN_POINT || !known(self, point) {
+                    return Err(SketchError::UnknownPoint);
+                }
+                if !known_line(self, line) {
+                    return Err(SketchError::UnknownEntity);
+                }
+            }
         }
         self.constraints.push(c);
         Ok((self.constraints.len() - 1) as u32)
@@ -474,6 +487,38 @@ impl Sketch {
         let mut removed_entities: Vec<u32> = Vec::new();
         self.collect_removal(id, true, &mut dead_points, &mut removed_entities);
 
+        // A line's midpoint points are derived geometry: they die with it,
+        // cascading entities through them like a point delete does — to
+        // fixpoint, since a cascaded line may itself carry midpoint points.
+        loop {
+            let mut newly: Vec<u32> = Vec::new();
+            for lid in &removed_entities {
+                if self
+                    .entities
+                    .iter()
+                    .any(|e| matches!(e, SketchEntity::Line { id, .. } if *id == *lid))
+                {
+                    for c in &self.constraints {
+                        if let SketchConstraint::Midpoint { point, line } = *c
+                            && line == *lid
+                            && !dead_points.contains(&point)
+                            && !newly.contains(&point)
+                        {
+                            newly.push(point);
+                        }
+                    }
+                }
+            }
+            if newly.is_empty() {
+                break;
+            }
+            for p in newly {
+                // Dependent entities die without sweeping their other
+                // endpoints (point-delete semantics).
+                self.collect_removal(p, false, &mut dead_points, &mut removed_entities);
+            }
+        }
+
         self.entities.retain(|e| !removed_entities.contains(&e.id()));
 
         // A candidate point stays if a surviving entity still references it,
@@ -521,6 +566,9 @@ impl Sketch {
             | SketchConstraint::Angle { a, b, .. }
             | SketchConstraint::Tangent { a, b } => {
                 !(gone_entities.contains(&a) || gone_entities.contains(&b))
+            }
+            SketchConstraint::Midpoint { point, line } => {
+                !(gone_points.contains(&point) || gone_entities.contains(&line))
             }
         });
     }
@@ -698,6 +746,9 @@ impl Sketch {
                     if let Some(shared) = shared_point_of(a, b, &self.entities) {
                         sys.add_constraint_tangent_lines(handle, WORKPLANE, a, b, shared);
                     }
+                }
+                SketchConstraint::Midpoint { point, line } => {
+                    sys.add_constraint_at_midpoint(handle, WORKPLANE, point, line);
                 }
             }
         }
