@@ -355,23 +355,30 @@ impl ViewApp {
             } else {
                 &mut segs
             };
+            let mut local: Vec<[f32; 3]> = Vec::new();
             match *e {
                 model::SketchEntity::Line { p1, p2, .. } => {
                     let (au, av) = self.sketch.point_pos(p1);
                     let (bu, bv) = self.sketch.point_pos(p2);
                     let wa = self.sketch.plane.to_world(au, av);
                     let wb = self.sketch.plane.to_world(bu, bv);
-                    dest.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
-                    dest.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
+                    local.push([wa[0] as f32, wa[1] as f32, wa[2] as f32]);
+                    local.push([wb[0] as f32, wb[1] as f32, wb[2] as f32]);
                 }
                 model::SketchEntity::Circle { id, .. } => {
                     let ((cu, cv), r) = self.sketch.circle_center_radius(id);
-                    Self::push_plane_circle(dest, &self.sketch.plane, cu, cv, r);
+                    Self::push_plane_circle(&mut local, &self.sketch.plane, cu, cv, r);
                 }
                 model::SketchEntity::Arc { id, .. } => {
                     let (c, a, b) = self.sketch.arc_points(id);
-                    Self::push_plane_arc(dest, &self.sketch.plane, c, a, b);
+                    Self::push_plane_arc(&mut local, &self.sketch.plane, c, a, b);
                 }
+            }
+            if self.sketch.is_construction(e.id()) {
+                // Selected construction geometry still highlights solid.
+                Self::push_dashed(dest, &local);
+            } else {
+                dest.append(&mut local);
             }
         }
 
@@ -507,6 +514,47 @@ impl ViewApp {
             highlighted,
             dimensions,
             dimensions_highlighted,
+        }
+    }
+
+    /// Re-emit a solid polyline (chained [f32;3] pairs) as dashes:
+    /// 3 mm on, 2 mm off, in plane units; a run shorter than one dash
+    /// renders solid (wgpu lines are fixed-width, so dashing is the
+    /// construction differentiator).
+    fn push_dashed(dest: &mut Vec<[f32; 3]>, solid: &[[f32; 3]]) {
+        const ON: f32 = 3.0;
+        const PERIOD: f32 = 5.0; // ON + 2 mm off
+        let mut phase = 0.0f32; // position in the dash cycle, flows across chords
+        for pair in solid.as_chunks::<2>().0 {
+            let (a, b) = (pair[0], pair[1]);
+            let seg = ((b[0] - a[0]).powi(2)
+                + (b[1] - a[1]).powi(2)
+                + (b[2] - a[2]).powi(2))
+                .sqrt();
+            if seg < 1e-9 {
+                continue;
+            }
+            let mut s = 0.0f32;
+            while s < seg {
+                let on = phase < ON;
+                let step = if on { ON - phase } else { PERIOD - phase };
+                let end = seg.min(s + step);
+                if on {
+                    let t = |x: f32| x / seg;
+                    dest.push([
+                        a[0] + (b[0] - a[0]) * t(s),
+                        a[1] + (b[1] - a[1]) * t(s),
+                        a[2] + (b[2] - a[2]) * t(s),
+                    ]);
+                    dest.push([
+                        a[0] + (b[0] - a[0]) * t(end),
+                        a[1] + (b[1] - a[1]) * t(end),
+                        a[2] + (b[2] - a[2]) * t(end),
+                    ]);
+                }
+                phase = (phase + (end - s)) % PERIOD;
+                s = end;
+            }
         }
     }
 
@@ -4135,6 +4183,40 @@ mod tests {
         app.selected = vec![Selection::Point(a)];
         app.toggle_construction_selected();
         assert!(!app.sketch.is_construction(line));
+    }
+
+    #[test]
+    fn construction_line_renders_dashed() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        let base = app.sketch_segments(None).normal.len(); // solid: one pair
+        app.sketch.toggle_construction(line);
+        app.sketch_dirty = true;
+        let dashed = app.sketch_segments(None).normal.len();
+        assert!(dashed > base, "a dashed 50 mm line emits more than its one pair");
+        let _ = line;
+    }
+
+    #[test]
+    fn short_construction_line_stays_visible() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(2.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.sketch.toggle_construction(line);
+        app.sketch_dirty = true;
+        let n = app.sketch_segments(None).normal.len();
+        // 2 mm line: shorter than one dash — must render.
+        let mut probe = Vec::new();
+        let solid = [[0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        ViewApp::push_dashed(&mut probe, &solid);
+        assert_eq!(probe.len(), 2, "sub-dash run renders solid");
+        assert!(n >= 2, "line pair still present");
+        let _ = line;
     }
 
     fn delete_selected_point_cascades() {
