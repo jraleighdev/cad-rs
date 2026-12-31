@@ -1,9 +1,11 @@
 mod camera;
+mod theme;
 mod viewport;
 
 use camera::{Camera, ray_plane_uv};
 use eframe::egui;
 use std::path::PathBuf;
+use theme::{StatusSeverity, severity_color};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -14,7 +16,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "cad-rs",
         options,
-        Box::new(|_cc| Ok(Box::new(ViewApp::default()))),
+        Box::new(|cc| {
+            theme::apply_egui(&cc.egui_ctx);
+            Ok(Box::new(ViewApp::default()))
+        }),
     )
 }
 
@@ -2650,29 +2655,6 @@ fn tool_armed_hint(tool: Tool) -> Option<&'static str> {
     }
 }
 
-/// How prominent a status-line message is; decides its color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StatusSeverity {
-    /// Neutral instruction (e.g. an armed tool's next step).
-    Info,
-    /// Something worked (solve OK, dimension added).
-    Success,
-    /// The action was refused or ineffective (blank name, same point twice).
-    Warning,
-    /// The edit broke the sketch (solver failure).
-    Error,
-}
-
-/// The message palette (requester-defined): Info/Success green,
-/// Warning yellow, Error/Failure red.
-fn severity_color(sev: StatusSeverity) -> egui::Color32 {
-    match sev {
-        StatusSeverity::Info | StatusSeverity::Success => egui::Color32::from_rgb(120, 220, 160),
-        StatusSeverity::Warning => egui::Color32::from_rgb(235, 200, 80),
-        StatusSeverity::Error => egui::Color32::from_rgb(235, 90, 90),
-    }
-}
-
 fn status_text(status: Option<model::SolveStatus>) -> String {
     match status {
         None => String::new(),
@@ -2799,7 +2781,7 @@ fn toolbar_tools(mode: Mode) -> Vec<&'static str> {
 impl eframe::App for ViewApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, egui::Color32::from_rgb(24, 24, 28));
+            .rect_filled(ui.max_rect(), 0.0, theme::MANTLE);
         // All egui chrome comes first: the UI must work (and be testable)
         // even when the wgpu render state is unavailable.
         self.top_bars(ui);
@@ -3081,7 +3063,7 @@ impl eframe::App for ViewApp {
 
         // Dimension value labels, drawn over the viewport after the 3D
         // callback so they sit on top. Violet matches fs_dimension.
-        const DIMENSION_COLOR: egui::Color32 = egui::Color32::from_rgb(158, 64, 242);
+        const DIMENSION_COLOR: egui::Color32 = theme::MAUVE;
         for (text, world) in self.dimension_labels() {
             if let Some(pos) = self.project_to_screen(rect, world) {
                 ui.painter().text(

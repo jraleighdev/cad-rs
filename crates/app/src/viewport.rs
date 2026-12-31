@@ -574,7 +574,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let light = normalize(vec3<f32>(0.5, 1.0, 0.4));
     let diffuse = max(dot(n, light), 0.0);
-    let base = vec3<f32>(0.55, 0.60, 0.66);
+    let base = vec3<f32>(0.345, 0.357, 0.439); // catppuccin surface2 #585b70
     let col = base * (0.35 + 0.65 * diffuse);
     return vec4<f32>(col, 1.0);
 }
@@ -592,42 +592,42 @@ fn vs_line(@location(0) pos: vec3<f32>) -> LineOut {
 
 @fragment
 fn fs_line(_in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.25, 0.25, 0.28, 1.0);
+    return vec4<f32>(0.424, 0.439, 0.525, 1.0); // overlay0 #6c7086
 }
 
 @fragment
 fn fs_sketch(_in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.15, 0.85, 0.95, 1.0);
+    return vec4<f32>(0.455, 0.780, 0.925, 1.0); // sapphire #74c7ec
 }
 
 @fragment
 fn fs_highlight(_in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(1.0, 0.65, 0.1, 1.0);
+    return vec4<f32>(0.980, 0.702, 0.529, 1.0); // peach #fab387
 }
 
 @fragment
 fn fs_hover(_in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.95, 0.95, 0.4, 1.0);
+    return vec4<f32>(0.976, 0.886, 0.686, 1.0); // yellow #f9e2af
 }
 
 @fragment
 fn fs_dimension(_in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.62, 0.25, 0.95, 1.0); // violet — distinct from sketch/highlight/hover
+    return vec4<f32>(0.796, 0.651, 0.969, 1.0); // mauve #cba6f7
 }
 
 @fragment
 fn fs_dimension_highlight(_in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.80, 0.50, 1.0, 1.0); // lighter violet — hovered dimension
+    return vec4<f32>(0.706, 0.745, 0.996, 1.0); // lavender #b4befe
 }
 
 @fragment
 fn fs_plane(_in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.82, 0.82, 0.82, 0.5); // translucent fill
+    return vec4<f32>(0.192, 0.196, 0.267, 0.5); // surface0 #313244 translucent
 }
 
 @fragment
 fn fs_plane_edge(_in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.62, 0.62, 0.62, 1.0); // opaque darker edge
+    return vec4<f32>(0.424, 0.439, 0.525, 1.0); // overlay0 #6c7086
 }
 "#;
 
@@ -653,8 +653,8 @@ pub struct Viewport {
 }
 
 impl Viewport {
-    /// Opaque light-grey workspace background behind the 3D scene.
-    pub const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0xd8, 0xd8, 0xd8);
+    /// Mocha workspace behind the 3D scene.
+    pub const BACKGROUND: egui::Color32 = crate::theme::BASE;
     /// Registers pipelines and buffers with the renderer. Idempotent.
     pub fn init(&mut self, render_state: &egui_wgpu::RenderState) {
         if self.ready {
