@@ -92,17 +92,6 @@ fn delete_line_cascades_through_midpoint_point() {
     assert_eq!(sk.entities.len(), 0);
 }
 
-fn line_and_constrained_point() -> (Sketch, u32, u32, u32) {
-    let mut sk = Sketch::on_plane(Plane::XY);
-    let a = sk.add_point(0.0, 0.0);
-    let b = sk.add_point(50.0, 0.0);
-    let line = sk.add_line(a, b);
-    let p = sk.add_point(25.0, 3.0);
-    sk.add_constraint(SketchConstraint::Midpoint { point: p, line })
-        .unwrap();
-    (sk, a, b, p)
-}
-
 /// The constrained line, fully anchored: `a` on the origin, the line
 /// horizontal, `b` 50 mm out. Without an anchor the solve is
 /// under-constrained and the solver's least-norm step drifts every free
