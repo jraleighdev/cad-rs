@@ -1662,7 +1662,7 @@ impl ViewApp {
                 // Distance to each end going CCW from it: pick the nearer.
                 let d0 = (s0 - theta).rem_euclid(std::f64::consts::TAU);
                 let d1 = (theta - s1).rem_euclid(std::f64::consts::TAU);
-                if d0 <= d1 {
+                if d0 < d1 {
                     s0
                 } else {
                     s1
@@ -1674,8 +1674,10 @@ impl ViewApp {
             return Some(DiameterGeom {
                 pick: (outer, attach),
                 segments: vec![(outer, attach)],
-                // The arrow points inward: tip on the arc, strokes outside.
-                arrows: vec![(attach, (-dir_x, -dir_y))],
+                // The head touches the arc pointing inward; the barbs trail
+                // back OUTSIDE the arc (push_arrowhead's dir is the barb
+                // direction).
+                arrows: vec![(attach, (dir_x, dir_y))],
                 label_anchor: (outer.0 + 2.0 * dir_x, outer.1 + 2.0 * dir_y),
                 label: format!("R{:.1}", value / 2.0),
             });
@@ -1687,8 +1689,11 @@ impl ViewApp {
             pick: (attach_a, attach_b),
             segments: vec![(attach_a, attach_b)],
             arrows: vec![
-                (attach_a, (theta.cos(), theta.sin())),
-                (attach_b, (-theta.cos(), -theta.sin())),
+                // Heads on the circle pointing outward; barbs trail inside
+                // toward the center (push_arrowhead's dir is the barb
+                // direction).
+                (attach_a, (-theta.cos(), -theta.sin())),
+                (attach_b, (theta.cos(), theta.sin())),
             ],
             label_anchor: (
                 attach_a.0 + 4.0 * theta.cos(),
@@ -2364,11 +2369,9 @@ impl ViewApp {
 type Feet = ((f64, f64), (f64, f64), (f64, f64));
 
 /// A Diameter dimension's derived geometry: pick segment, rendered
-/// segments, arrow tips (with their pointing directions), label.
+/// segments, arrow tips (each with the BARB direction — the strokes
+/// trail back along it, so the head points the other way), label.
 struct DiameterGeom {
-    /// The line/leader to grab (plane mm); consumed by the placement
-    /// drag's pick (wired in the interaction task).
-    #[allow(dead_code)]
     pick: ((f64, f64), (f64, f64)),
     segments: Vec<((f64, f64), (f64, f64))>,
     arrows: Vec<((f64, f64), (f64, f64))>,
@@ -5314,9 +5317,16 @@ mod tests {
         let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
         // Clamped to the nearer sweep end (90°): same geometry as 90.
         assert!(dims.contains(&v(40.0, 75.0)) && dims.contains(&v(40.0, 65.0)));
+        // The unclamped angle-180 rendering would have been at (15,40)/(5,40).
+        assert!(!dims.contains(&v(15.0, 40.0)) && !dims.contains(&v(5.0, 40.0)));
+        // Exact tie: 225° is equidistant from both sweep ends — the plan
+        // pins ties to the END angle (90°), same geometry as above.
+        app.sketch.set_dimension_angle(0, 225.0).unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
         assert!(
-            !dims.contains(&v(-60.0, 40.0)),
-            "the arrow never lands off the arc's sweep"
+            dims.contains(&v(40.0, 75.0)) && dims.contains(&v(40.0, 65.0)),
+            "exact ties clamp to the sweep's end angle"
         );
     }
 
@@ -5500,6 +5510,64 @@ mod tests {
         );
         let geo = app.sketch_segments(Some((200.0, 200.0)));
         assert!(geo.dimensions_highlighted.is_empty());
+    }
+
+    #[test]
+    fn arc_arrow_points_at_the_arc() {
+        // Radius-leader convention: the head touches the arc pointing
+        // inward; the barbs trail OUTSIDE the arc.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let s = app.sketch.add_point(65.0, 40.0);
+        let e = app.sketch.add_point(40.0, 65.0);
+        let arc = app.sketch.add_arc(c, s, e);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: arc,
+                value: 50.0,
+                var: None,
+                angle: 90.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        // Attach (40,65); barbs at (40 ± 2, 65 + 3.46) — outside the arc.
+        assert!(
+            dims.iter().any(|p| {
+                ((p[0] - 38.0).abs() < 0.6 && (p[1] - 68.5).abs() < 0.6)
+                    || ((p[0] - 42.0).abs() < 0.6 && (p[1] - 68.5).abs() < 0.6)
+            }),
+            "the arc's arrow barbs trail outside the arc: {dims:?}"
+        );
+    }
+
+    #[test]
+    fn circle_arrows_point_outward_barbs_inside() {
+        // Diameter-line convention: heads on the circle pointing outward,
+        // barbs trailing inside toward the center.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(40.0, 40.0);
+        let circ = app.sketch.add_circle(c, 25.0);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter {
+                circle: circ,
+                value: 50.0,
+                var: None,
+                angle: 0.0,
+            })
+            .unwrap();
+        app.re_solve();
+        let dims = app.sketch_segments(None).dimensions;
+        // Attach (65,40); barbs at (65 − 3.46, 40 ± 2) — inside the circle.
+        assert!(
+            dims.iter().any(|p| {
+                ((p[0] - 61.5).abs() < 0.6 && (p[1] - 42.0).abs() < 0.6)
+                    || ((p[0] - 61.5).abs() < 0.6 && (p[1] - 38.0).abs() < 0.6)
+            }),
+            "the circle's arrow barbs trail inside: {dims:?}"
+        );
     }
 
     #[test]
