@@ -75,7 +75,7 @@ pub fn apply_egui(ctx: &egui::Context) {
         v.faint_bg_color = SURFACE0;
         v.override_text_color = Some(TEXT);
         v.widgets.noninteractive.bg_fill = SURFACE0;
-        v.widgets.noninteractive.fg_stroke.color = TEXT;
+        v.widgets.noninteractive.fg_stroke.color = SUBTEXT0;
         v.widgets.inactive.bg_fill = SURFACE0;
         v.widgets.inactive.fg_stroke.color = TEXT;
         v.widgets.hovered.bg_fill = SURFACE1;
@@ -105,5 +105,10 @@ mod tests {
         apply_egui(&ctx);
         assert_eq!(ctx.style_of(egui::Theme::Dark).visuals.panel_fill, MANTLE);
         assert_eq!(ctx.style_of(egui::Theme::Light).visuals.panel_fill, MANTLE);
+        // Weak/secondary text (egui's dim slot) must be the subtext token.
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.widgets.noninteractive.fg_stroke.color,
+            SUBTEXT0
+        );
     }
 }

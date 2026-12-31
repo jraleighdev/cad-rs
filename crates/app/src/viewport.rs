@@ -592,7 +592,7 @@ fn vs_line(@location(0) pos: vec3<f32>) -> LineOut {
 
 @fragment
 fn fs_line(_in: LineOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.271, 0.278, 0.353, 1.0); // surface1 #45475a
+    return vec4<f32>(0.424, 0.439, 0.525, 1.0); // overlay0 #6c7086
 }
 
 @fragment
