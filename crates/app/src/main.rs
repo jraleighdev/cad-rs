@@ -1206,6 +1206,43 @@ impl ViewApp {
         self.re_solve();
     }
 
+    /// Q with entities selected: toggle each between profile and
+    /// construction (the Onshape convention, same select-then-act
+    /// pattern as Delete). Points and the origin are ignored.
+    fn toggle_construction_selected(&mut self) {
+        let ids: Vec<u32> = self
+            .selected
+            .iter()
+            .filter_map(|sel| match *sel {
+                Selection::Line(id) | Selection::Circle(id) | Selection::Arc(id) => Some(id),
+                Selection::Point(_) => None,
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let n = ids.len();
+        for id in &ids {
+            self.sketch.toggle_construction(*id);
+        }
+        // Status text reflects the after-state: how many of the toggled
+        // ids are flagged now.
+        let flagged = ids
+            .iter()
+            .filter(|id| self.sketch.is_construction(**id))
+            .count();
+        self.status_hint = Some(if flagged == 0 {
+            (StatusSeverity::Info, format!("{n} → profile"))
+        } else {
+            (
+                StatusSeverity::Info,
+                format!("{flagged} → construction"),
+            )
+        });
+        self.sketch_dirty = true;
+        self.part_dirty = true;
+    }
+
     /// Press in sketch mode with no tool: grab a point (8 mm) to drag, or
     /// start a rubber-band selection box on empty space.
     /// Whether pointer movement drives a gesture this frame (point drag,
@@ -2622,6 +2659,7 @@ impl eframe::App for ViewApp {
         let mut zoom = 1.0f32;
         let mut cancelled = false;
         let mut delete_requested = false;
+        let mut construction_requested = false;
         let mut cursor_plane: Option<(f64, f64)> = None;
         let mut press_started = false;
         let mut released = false;
@@ -2665,6 +2703,7 @@ impl eframe::App for ViewApp {
                 if !self.selected.is_empty() && i.key_pressed(egui::Key::Delete) {
                     delete_requested = true;
                 }
+                construction_requested = i.key_pressed(egui::Key::Q);
             }
             zoom = (1.0f32 - i.smooth_scroll_delta().y * 0.0015).max(1e-3);
         });
@@ -2685,6 +2724,9 @@ impl eframe::App for ViewApp {
         }
         if delete_requested {
             self.delete_selected();
+        }
+        if construction_requested {
+            self.toggle_construction_selected();
         }
 
         // Current cursor position on the sketch plane, for rubber-band
@@ -4056,6 +4098,45 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn q_toggle_flags_selected_entity() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.selected = vec![Selection::Line(line)];
+        app.toggle_construction_selected();
+        assert!(app.sketch.is_construction(line));
+        assert!(app.part_dirty);
+        assert!(app.status_hint.is_some());
+    }
+
+    #[test]
+    fn q_toggle_twice_returns_to_profile() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.selected = vec![Selection::Line(line)];
+        app.toggle_construction_selected();
+        app.toggle_construction_selected();
+        assert!(!app.sketch.is_construction(line));
+    }
+
+    #[test]
+    fn q_toggle_ignores_point_selection() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        app.selected = vec![Selection::Point(a)];
+        app.toggle_construction_selected();
+        assert!(!app.sketch.is_construction(line));
+    }
+
     fn delete_selected_point_cascades() {
         let mut app = ViewApp::default();
         app.enter_sketch();
