@@ -5,6 +5,7 @@ mod viewport;
 
 use camera::{Camera, ray_plane_uv};
 use eframe::egui;
+use settings::Settings;
 use std::path::PathBuf;
 use theme::{StatusSeverity, severity_color};
 
@@ -19,7 +20,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::apply_egui(&cc.egui_ctx);
-            Ok(Box::new(ViewApp::default()))
+            let settings = match Settings::default_path() {
+                Some(path) => Settings::load_from(&path),
+                None => Settings::default(),
+            };
+            Ok(Box::new(ViewApp::from_settings(settings)))
         }),
     )
 }
@@ -64,6 +69,9 @@ struct ViewApp {
     sketch_last_point: Option<u32>,
     /// View > Show planes toggle for the origin-plane squares.
     show_planes: bool,
+    /// View > Show points toggle for the per-point sketch markers
+    /// (origin marker always renders); persisted in the settings file.
+    pub show_points: bool,
     /// One-time upload guard for the constant plane geometry.
     planes_uploaded: bool,    /// Current selection (multi: click-stacking and box-select).
     selected: Vec<Selection>,
@@ -132,6 +140,7 @@ impl Default for ViewApp {
             sketch_dirty: true,
             sketch_last_point: None,
             show_planes: true,
+            show_points: true,
             planes_uploaded: false,
             selected: Vec::new(),
             hover: None,
@@ -156,6 +165,31 @@ impl Default for ViewApp {
 }
 
 impl ViewApp {
+    /// The production constructor: startup settings drive the flags.
+    pub fn from_settings(settings: Settings) -> Self {
+        Self {
+            show_points: settings.show_points,
+            ..Self::default()
+        }
+    }
+
+    /// Persist settings after a change; a failure is a stderr note — the
+    /// toggle stands regardless. The path is injectable so tests never
+    /// touch the user's real settings file.
+    fn save_settings(&self) {
+        self.save_settings_to(Settings::default_path());
+    }
+
+    fn save_settings_to(&self, path: Option<std::path::PathBuf>) {
+        let Some(path) = path else { return };
+        let s = Settings {
+            show_points: self.show_points,
+        };
+        if let Err(e) = s.save_to(&path) {
+            eprintln!("settings: save failed: {e}");
+        }
+    }
+
     fn enter_sketch(&mut self) {
         self.mode = Mode::Sketch;
         self.tool = Tool::None;
@@ -326,19 +360,23 @@ impl ViewApp {
 
         // Point markers: a circle-with-dot per sketch point, so a placed
         // but unconnected point is visible; selected points highlight.
-        for p in &self.sketch.points {
-            let (x, y) = self.sketch.point_pos(p.id);
-            let r = if self.selected.contains(&Selection::Point(p.id)) {
-                4.0
-            } else {
-                3.0
-            };
-            let dest = if self.selected.contains(&Selection::Point(p.id)) {
-                &mut highlighted
-            } else {
-                &mut segs
-            };
-            Self::push_point_marker(dest, &self.sketch.plane, x, y, r);
+        // View > Show points hides them (origin marker below is
+        // unconditional; snapping and selection are unaffected).
+        if self.show_points {
+            for p in &self.sketch.points {
+                let (x, y) = self.sketch.point_pos(p.id);
+                let r = if self.selected.contains(&Selection::Point(p.id)) {
+                    4.0
+                } else {
+                    3.0
+                };
+                let dest = if self.selected.contains(&Selection::Point(p.id)) {
+                    &mut highlighted
+                } else {
+                    &mut segs
+                };
+                Self::push_point_marker(dest, &self.sketch.plane, x, y, r);
+            }
         }
 
         // The workplane origin: a distinct square+dot reference the user
@@ -2232,6 +2270,9 @@ impl ViewApp {
                 }
             });
             ui.menu_button("View", |ui| {
+                if ui.checkbox(&mut self.show_points, "Show points").changed() {
+                    self.save_settings();
+                }
                 ui.checkbox(&mut self.show_planes, "Show planes");
             });
         });
@@ -4439,6 +4480,78 @@ mod tests {
             "failure surfaced on the status line"
         );
         assert_eq!(app.file_path, None, "not adopted as the open file");
+    }
+
+    #[test]
+    fn point_markers_respect_flag() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(10.0, 10.0);
+        app.sketch_dirty = true;
+        let with_markers = app.sketch_segments(None).normal.len();
+        app.show_points = false;
+        app.sketch_dirty = true;
+        let without = app.sketch_segments(None).normal.len();
+        assert!(without < with_markers, "markers suppressed");
+        // The origin marker always stays.
+        assert!(without > 0, "origin marker still rendered");
+        let _ = a;
+    }
+
+    #[test]
+    fn hidden_points_still_snap() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(10.0, 10.0);
+        app.show_points = false;
+        assert_eq!(
+            app.nearby_point((10.0, 10.0), &[]),
+            Some(a),
+            "snapping ignores rendering"
+        );
+    }
+
+    #[test]
+    fn from_settings_applies_flag() {
+        let app = ViewApp::from_settings(Settings { show_points: false });
+        assert!(!app.show_points);
+        let app = ViewApp::from_settings(Settings::default());
+        assert!(app.show_points);
+    }
+
+    #[test]
+    fn failed_save_keeps_toggle() {
+        // Saving to an unwritable path must not revert the flag or panic.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let before = app.show_points;
+        app.show_points = !before;
+        let unwritable = std::path::PathBuf::from("/proc/nonexistent/settings.json");
+        app.save_settings_to(Some(unwritable));
+        assert_eq!(app.show_points, !before, "flag stands regardless of save result");
+    }
+
+    // Real menu interaction through the headless eframe harness (GPU),
+    // mirroring the Show planes test.
+    #[test]
+    fn view_menu_toggles_show_points_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        assert!(harness.state().show_points, "starts on");
+
+        harness.get_by_label("View").click();
+        harness.run();
+        harness.get_by_label("Show points").click();
+        harness.run();
+        assert!(!harness.state().show_points, "toggled off");
+
+        harness.get_by_label("View").click();
+        harness.run();
+        harness.get_by_label("Show points").click();
+        harness.run();
+        assert!(harness.state().show_points, "toggled back on");
     }
 
     #[test]
