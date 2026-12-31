@@ -41,6 +41,8 @@ pub enum PartFileError {
     Io(std::io::Error),
     Json(serde_json::Error),
     UnsupportedVersion(u32),
+    /// A reference in the file doesn't resolve (naming what).
+    Invalid(String),
 }
 
 impl fmt::Display for PartFileError {
@@ -51,6 +53,7 @@ impl fmt::Display for PartFileError {
             PartFileError::UnsupportedVersion(v) => {
                 write!(f, "unsupported part file version {v} (this build reads {PART_VERSION})")
             }
+            PartFileError::Invalid(msg) => write!(f, "invalid part file: {msg}"),
         }
     }
 }
@@ -60,7 +63,7 @@ impl std::error::Error for PartFileError {
         match self {
             PartFileError::Io(e) => Some(e),
             PartFileError::Json(e) => Some(e),
-            PartFileError::UnsupportedVersion(_) => None,
+            PartFileError::UnsupportedVersion(_) | PartFileError::Invalid(_) => None,
         }
     }
 }
@@ -91,13 +94,31 @@ impl Part {
         std::fs::write(path, json).map_err(PartFileError::Io)
     }
 
-    /// Load and version-check; unknown fields are tolerated (serde default).
+    /// Load, version-check, then validate every reference at the
+    /// boundary — a file that fails either returns an error, never a
+    /// half-built part.
     pub fn load(path: &Path) -> Result<Part, PartFileError> {
         let text = std::fs::read_to_string(path).map_err(PartFileError::Io)?;
-        let part: Part = serde_json::from_str(&text).map_err(PartFileError::Json)?;
-        if part.version != PART_VERSION {
-            return Err(PartFileError::UnsupportedVersion(part.version));
+        // Peek the version before struct parse: a drifted newer file
+        // reports its version, not a misleading field error. A missing
+        // header reports version 0.
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(PartFileError::Json)?;
+        let version = value.get("cadrs_version").and_then(|v| v.as_u64()).unwrap_or(0);
+        if version != PART_VERSION as u64 {
+            return Err(PartFileError::UnsupportedVersion(version as u32));
         }
+        let part: Part = serde_json::from_value(value).map_err(PartFileError::Json)?;
+        part.validate()?;
         Ok(part)
+    }
+
+    /// Reference-integrity check over every feature sketch; pure.
+    pub fn validate(&self) -> Result<(), PartFileError> {
+        for feature in &self.features {
+            for sk in &feature.sketches {
+                sk.validate().map_err(PartFileError::Invalid)?;
+            }
+        }
+        Ok(())
     }
 }

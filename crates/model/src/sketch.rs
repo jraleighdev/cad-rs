@@ -790,6 +790,151 @@ pub struct SketchData {
     pub construction: std::collections::BTreeSet<u32>,
 }
 
+impl SketchData {
+    /// Boundary check for a loaded sketch: every reference must resolve.
+    /// Pure — checks only, no repair, first problem wins. Workplane group
+    /// params (1-7) are merged in at conversion time and may be absent on
+    /// disk; the origin point (a legal Coincident/Distance reference, but
+    /// never a Midpoint point) is not serialized in `points`.
+    pub fn validate(&self) -> Result<(), String> {
+        const WORKPLANE_PARAMS: std::ops::RangeInclusive<u32> = 1..=7;
+        let known_param = |h: u32| self.params.contains_key(&h) || WORKPLANE_PARAMS.contains(&h);
+        let point_ids: std::collections::HashSet<u32> =
+            self.points.iter().map(|p| p.id).collect();
+        let entity_ids: std::collections::HashSet<u32> =
+            self.entities.iter().map(|e| e.id()).collect();
+        let known_point = |id: u32| point_ids.contains(&id) || id == ORIGIN_POINT;
+
+        // Ids must be unique.
+        let mut seen: std::collections::HashSet<u32> = Default::default();
+        for p in &self.points {
+            if !seen.insert(p.id) {
+                return Err(format!("duplicate point id {}", p.id));
+            }
+        }
+        let mut seen: std::collections::HashSet<u32> = Default::default();
+        for e in &self.entities {
+            if !seen.insert(e.id()) {
+                return Err(format!("duplicate entity id {}", e.id()));
+            }
+        }
+
+        for p in &self.points {
+            for (h, kind) in [(p.u_param, "u"), (p.v_param, "v")] {
+                if !known_param(h) {
+                    return Err(format!("point {} references missing {kind} param {h}", p.id));
+                }
+            }
+        }
+
+        for e in &self.entities {
+            let id = e.id();
+            let fail = |kind: &str, v: u32| -> Result<(), String> {
+                Err(format!("entity {id} references missing {kind} {v}"))
+            };
+            match *e {
+                SketchEntity::Line { p1, p2, .. } => {
+                    for pt in [p1, p2] {
+                        if !known_point(pt) {
+                            fail("point", pt)?;
+                        }
+                    }
+                }
+                SketchEntity::Circle { center, radius_param, dist_entity, .. } => {
+                    if !known_point(center) {
+                        fail("point", center)?;
+                    }
+                    for h in [radius_param, dist_entity] {
+                        if !known_param(h) {
+                            fail("param", h)?;
+                        }
+                    }
+                }
+                SketchEntity::Arc { center, start, end, .. } => {
+                    for pt in [center, start, end] {
+                        if !known_point(pt) {
+                            fail("point", pt)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_line = |v: u32| {
+            self.entities
+                .iter()
+                .any(|e| matches!(e, SketchEntity::Line { id, .. } if *id == v))
+        };
+        let is_round = |v: u32| {
+            self.entities.iter().any(|e| {
+                matches!(e, SketchEntity::Circle { id, .. } | SketchEntity::Arc { id, .. } if *id == v)
+            })
+        };
+        for (i, c) in self.constraints.iter().enumerate() {
+            let fail = |kind: &str, v: u32| -> Result<(), String> {
+                Err(format!("constraint {i} references missing {kind} {v}"))
+            };
+            match *c {
+                SketchConstraint::Coincident { a, b }
+                | SketchConstraint::Distance { a, b, .. } => {
+                    for pt in [a, b] {
+                        if !known_point(pt) {
+                            fail("point", pt)?;
+                        }
+                    }
+                }
+                SketchConstraint::Diameter { circle, .. } => {
+                    // Same type bar as add_constraint: a circle or an arc.
+                    if !is_round(circle) {
+                        fail("entity", circle)?;
+                    }
+                }
+                SketchConstraint::Horizontal { line } | SketchConstraint::Vertical { line } => {
+                    if !is_line(line) {
+                        fail("entity", line)?;
+                    }
+                }
+                SketchConstraint::Parallel { a, b }
+                | SketchConstraint::Perpendicular { a, b }
+                | SketchConstraint::EqualLength { a, b }
+                | SketchConstraint::Angle { a, b, .. }
+                | SketchConstraint::Tangent { a, b } => {
+                    for e in [a, b] {
+                        if !is_line(e) {
+                            fail("entity", e)?;
+                        }
+                    }
+                }
+                SketchConstraint::Midpoint { point, line } => {
+                    // The origin is never a placeable midpoint point.
+                    if point == ORIGIN_POINT || !known_point(point) {
+                        return Err(format!(
+                            "constraint {i} cannot use the origin as a midpoint point"
+                        ));
+                    }
+                    if !is_line(line) {
+                        fail("entity", line)?;
+                    }
+                }
+            }
+        }
+
+        for id in &self.construction {
+            if !entity_ids.contains(id) {
+                return Err(format!("construction references missing entity {id}"));
+            }
+        }
+
+        for (h, v) in &self.params {
+            if !v.is_finite() {
+                return Err(format!("param {h} is not finite"));
+            }
+        }
+
+        Ok(())
+    }
+}
+
 impl From<&Sketch> for SketchData {
     fn from(sk: &Sketch) -> Self {
         SketchData {
