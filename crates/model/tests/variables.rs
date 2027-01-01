@@ -357,6 +357,7 @@ fn part_variables_roundtrip() {
     part.variables = vec![model::Variable {
         name: "width".to_string(),
         value: 50.0,
+        unitless: false,
     }];
     let json = serde_json::to_string_pretty(&part).unwrap();
     let back: Part = serde_json::from_str(&json).unwrap();

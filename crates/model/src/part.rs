@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::sketch::{Sketch, SketchData};
+use crate::units::Unit;
 
 pub const PART_VERSION: u32 = 1;
 
@@ -14,6 +15,10 @@ pub const PART_VERSION: u32 = 1;
 pub struct Variable {
     pub name: String,
     pub value: f64,
+    /// A unitless count ("4 ul") rather than a length in the part's
+    /// unit; the equations slice consumes this.
+    #[serde(default)]
+    pub unitless: bool,
 }
 
 /// A saved part: version header, name, and its features' sketches.
@@ -27,6 +32,10 @@ pub struct Part {
     /// names are unique (enforced by the app's create/rename paths).
     #[serde(default)]
     pub variables: Vec<Variable>,
+    /// The part's default measurement unit; values are stored in mm
+    /// regardless — this scales entry and display only.
+    #[serde(default)]
+    pub unit: Unit,
 }
 
 /// One feature in the tree; a slice is one feature holding one sketch.
@@ -79,6 +88,7 @@ impl Part {
                 sketches: vec![SketchData::from(sketch)],
             }],
             variables: Vec::new(),
+            unit: Unit::default(),
         }
     }
 
