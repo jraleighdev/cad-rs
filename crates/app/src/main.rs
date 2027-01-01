@@ -403,9 +403,9 @@ impl ViewApp {
             for p in &self.sketch.points {
                 let (x, y) = self.sketch.point_pos(p.id);
                 let r = if self.selected.contains(&Selection::Point(p.id)) {
-                    4.0
-                } else {
                     3.0
+                } else {
+                    2.0
                 };
                 let dest = if self.selected.contains(&Selection::Point(p.id)) {
                     &mut highlighted
@@ -6125,9 +6125,11 @@ mod tests {
         let dist = |p: &[f32; 3]| ((p[0] - 10.0_f32).powi(2) + (p[1] - 10.0_f32).powi(2)).sqrt();
         let segs: Vec<_> = g.highlighted.iter().filter(|p| near(p)).collect();
         assert!(!segs.is_empty(), "marker drawn");
-        // No marker endpoint at the exact center (an X cross would have those).
+        // No marker endpoint at the exact center (an X cross would have those);
+        // the innermost dot ring sits at 0.1 × marker radius (0.3 at the
+        // selected size), so the threshold stays below that.
         assert!(
-            segs.iter().all(|p| dist(p) > 0.3),
+            segs.iter().all(|p| dist(p) > 0.25),
             "no segment endpoint at the exact center"
         );
         // Outline ring present: some endpoints on a > 2.5 mm radius.
