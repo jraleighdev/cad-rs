@@ -96,6 +96,10 @@ struct ViewApp {
     /// A tool-armed press on empty space: a drag from here draws the
     /// shape (box-select is off while a drawing tool is armed).
     tool_drag_start: Option<(f64, f64)>,
+    /// Where a point grab started — the pointer-move handler fires every
+    /// frame while grabbing, so drag-select/move must gate on real
+    /// movement from here, not just on being called.
+    drag_start_pos: Option<(f64, f64)>,
     /// The press started ON an existing point (attach-start): its
     /// no-move release must suppress the click (the start is already
     /// placed); a mid-shape no-move release must not.
@@ -173,6 +177,7 @@ impl Default for ViewApp {
             box_select: None,
             tool_drag_start: None,
             tool_drag_attached: false,
+            drag_start_pos: None,
             dragging: None,
             drag_moved: false,
             was_primary_down: false,
@@ -865,6 +870,7 @@ impl ViewApp {
         self.box_select = None;
         self.tool_drag_start = None;
         self.tool_drag_attached = false;
+        self.drag_start_pos = None;
     }
 
     /// Complete a rectangle from its first corner to `end` — shared by
@@ -1326,6 +1332,7 @@ impl ViewApp {
         self.box_select = None;
         self.tool_drag_start = None;
         self.tool_drag_attached = false;
+        self.drag_start_pos = None;
         self.dragging = None;
         self.last_status = None;
         self.file_path = None;
@@ -1511,6 +1518,7 @@ impl ViewApp {
             }
             self.tool_drag_start = Some(pos);
             self.tool_drag_attached = false;
+            self.drag_start_pos = None;
             self.drag_moved = false;
             return;
         }
@@ -1527,6 +1535,9 @@ impl ViewApp {
                 let (x, y) = self.sketch.point_pos(*id);
                 ((x - pos.0).powi(2) + (y - pos.1).powi(2)) as i64
             });
+        if self.dragging.is_some() {
+            self.drag_start_pos = Some(pos);
+        }
         // Dimension grab is the fallback: only when no point drag starts.
         if self.dragging.is_none() {
             self.begin_dimension_drag(
@@ -1535,9 +1546,11 @@ impl ViewApp {
                 rect,
             );
         }
-        self.drag_moved = self.dragging.is_some()
-            || self.box_select.is_some()
-            || self.dimension_dragging.is_some();
+        // The press near a point does NOT arm the drag flag — actual
+        // pointer movement arms it (the point-drag handler below), so a
+        // press-release without movement falls through to the click and
+        // selects. A real drag suppresses the click exactly as before.
+        self.drag_moved = self.box_select.is_some() || self.dimension_dragging.is_some();
         // A tool-armed press never reaches here as a grab — the draw
         // routing above owns it. Point-drag, dimension-drag fallback and
         // box-select are the no-tool behavior.
@@ -1603,6 +1616,15 @@ impl ViewApp {
             return;
         }
         if let Some(id) = self.dragging {
+            // The move handler fires every frame while grabbing — act
+            // only on real movement from the grab position, so a
+            // press-release without movement stays a click candidate.
+            let moved = self
+                .drag_start_pos
+                .is_some_and(|(sx, sy)| ((sx - pos.0).powi(2) + (sy - pos.1).powi(2)).sqrt() > 0.5);
+            if !moved {
+                return;
+            }
             if !self.drag_moved && !self.selected.contains(&Selection::Point(id)) {
                 // A drag that starts moving selects the dragged point,
                 // replacing any prior selection (the press itself never
@@ -1638,6 +1660,7 @@ impl ViewApp {
     fn pointer_release(&mut self, end: Option<(f64, f64)>) {
         let grabbed = self.dimension_dragging.take().is_some();
         self.dragging = None;
+        self.drag_start_pos = None;
         // Drag-draw completes on release; the same-frame click is
         // suppressed (drag_moved stays up until the next press recomputes it).
         if let Some(press) = self.tool_drag_start.take() {
@@ -1645,6 +1668,7 @@ impl ViewApp {
                 ((e.0 - press.0).powi(2) + (e.1 - press.1).powi(2)).sqrt() > 0.5
             });
             self.tool_drag_attached = false;
+        self.drag_start_pos = None;
             if moved
                 && matches!(self.tool, Tool::Rectangle | Tool::Line)
                 && let (Some(a), Some(end)) = (self.sketch_last_point.take(), end)
@@ -4436,7 +4460,10 @@ mod tests {
         let a = app.sketch.add_point(10.0, 10.0);
         app.re_solve();
         app.part_dirty = false;
+        // Mirror a real press: the grab position is what pointer_move
+        // measures movement against.
         app.dragging = Some(a);
+        app.drag_start_pos = Some((10.0, 10.0));
         app.pointer_move((15.0, 10.0));
         assert!(app.part_dirty, "a drag that moves solved geometry is an unsaved change");
     }
@@ -5251,6 +5278,94 @@ mod tests {
         // the line, and the line is outside the entity band there).
         assert!(
             matches!(app.hover_target((25.0, entity_mm * 1.5 - point_mm * 0.25)), Some(Selection::Point(id)) if id == lone)
+        );
+    }
+
+    #[test]
+    fn click_point_real_pipeline_selects() {
+        // The REAL event pipeline: press, release, click on a point —
+        // no tool armed. Regression: the press used to arm the drag
+        // flag, the release never cleared it for point grabs, and the
+        // flag blocked the click — points were unselectable in the
+        // real app (unit-level app.click tests bypass the dispatch).
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Line").click();
+        harness.run();
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        // Draw a segment so there is an endpoint point — clicks inside
+        // the viewport (clear of the side panels) and far enough from
+        // the origin that the 8 mm drawing snap can't pull the endpoint
+        // onto it.
+        click(&mut harness, egui::Pos2::new(200.0, 100.0));
+        click(&mut harness, egui::Pos2::new(550.0, 500.0));
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.sketch.points.len(), 2);
+        // Select the endpoint with a plain click — real pipeline.
+        click(&mut harness, egui::Pos2::new(550.0, 500.0));
+        harness.run();
+        let app = harness.state();
+        assert!(
+            app.selected
+                .iter()
+                .any(|s| matches!(s, Selection::Point(_))),
+            "a plain click on a point must select it"
+        );
+        // Ctrl-click a second point accumulates it (the two-points-and-
+        // constrain flow).
+        let click_ctrl =
+            |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+                harness.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::CTRL,
+                });
+                harness.step();
+                harness.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::CTRL,
+                });
+                harness.step();
+            };
+        // Ctrl-click adds the second point to the selection. The app
+        // reads the global modifiers state, which only a Modifiers
+        // event updates.
+        harness.event(egui::Event::ModifiersChanged(egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }));
+        harness.step();
+        click_ctrl(&mut harness, egui::Pos2::new(200.0, 100.0));
+        harness.run();
+        let app = harness.state();
+        let app = harness.state();
+        assert_eq!(
+            app.selected.len(),
+            2,
+            "ctrl-click adds the second point to the selection"
         );
     }
 
@@ -6346,7 +6461,10 @@ mod tests {
         assert_eq!(app.dragging, None);
     }
     #[test]
-    fn drag_does_not_select() {
+    fn drag_selects_the_dragged_point() {
+        // A drag is not a click on the line under it — the first real
+        // movement selects the dragged point (intended drag-select
+        // semantics; the old press-arming defeated this branch).
         let mut app = ViewApp::default();
         app.enter_sketch();
         let a = app.sketch.add_point(0.0, 0.0);
@@ -6356,8 +6474,7 @@ mod tests {
         app.pointer_press((0.0, 0.0));
         app.pointer_move((20.0, 0.0));
         app.pointer_release(None);
-        // A drag must not be treated as a click on the line.
-        assert!(app.selected.is_empty());
+        assert_eq!(app.selected, vec![Selection::Point(a)]);
     }
 
     #[test]
