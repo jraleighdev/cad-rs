@@ -45,7 +45,9 @@ fn minimal_file_without_workplane_params_validates() {
         name: "t".into(),
         features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![valid_sketch()] }],
         variables: vec![],
-    };
+        unit: model::Unit::Mm,
+    }
+;
     assert!(part.validate().is_ok());
 }
 
@@ -150,8 +152,10 @@ fn dimension_bound_to_unknown_variable_rejected() {
         version: model::part::PART_VERSION,
         name: "t".into(),
         features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![sk] }],
-        variables: vec![model::Variable { name: "width".into(), value: 10.0 }],
-    };
+        variables: vec![model::Variable { name: "width".into(), value: 10.0, unitless: false }],
+        unit: model::Unit::Mm,
+    }
+;
     let msg = part.validate().unwrap_err().to_string();
     assert!(msg.contains("height") && msg.contains("unknown variable"), "{msg}");
 }
@@ -170,8 +174,10 @@ fn binding_to_declared_variable_accepted() {
         version: model::part::PART_VERSION,
         name: "t".into(),
         features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![sk] }],
-        variables: vec![model::Variable { name: "width".into(), value: 50.0 }],
-    };
+        variables: vec![model::Variable { name: "width".into(), value: 50.0, unitless: false }],
+        unit: model::Unit::Mm,
+    }
+;
     assert!(part.validate().is_ok());
 }
 
@@ -183,8 +189,10 @@ fn standalone_variable_without_bindings_accepted() {
         version: model::part::PART_VERSION,
         name: "t".into(),
         features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![valid_sketch()] }],
-        variables: vec![model::Variable { name: "spare".into(), value: 1.0 }],
-    };
+        variables: vec![model::Variable { name: "spare".into(), value: 1.0, unitless: false }],
+        unit: model::Unit::Mm,
+    }
+;
     assert!(part.validate().is_ok());
 }
 
@@ -220,7 +228,9 @@ fn bad_reference_fails_at_load() {
         name: "t".into(),
         features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![sk] }],
         variables: vec![],
-    };
+        unit: model::Unit::Mm,
+    }
+;
     let path = temp_file("badref");
     part.save(&path).unwrap();
     assert!(matches!(

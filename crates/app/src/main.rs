@@ -118,6 +118,9 @@ struct ViewApp {
     /// The part's named variables (the panel table); saved into the part
     /// file and kept on load.
     variables: Vec<model::Variable>,
+    /// The part's default measurement unit (entry + display scale only;
+    /// storage stays mm).
+    unit: model::Unit,
     /// Transient user-facing hint (a refusal message); cleared by the
     /// next solve.
     status_hint: Option<(StatusSeverity, String)>,
@@ -137,6 +140,7 @@ impl Default for ViewApp {
             dimension_first: None,
             dimension_dragging: None,
             variables: Vec::new(),
+            unit: model::Unit::Mm,
             status_hint: None,
             // First-frame overlay upload: the sketch_dirty gate in ui()
             // must pass at startup so the origin marker draws immediately.
@@ -1096,12 +1100,30 @@ impl ViewApp {
         unreachable!()
     }
 
+    /// Flag a variable as a unitless count (or back to a length); only a
+    /// real change marks the part dirty.
+    fn set_variable_unitless(&mut self, name: &str, unitless: bool) {
+        if let Some(v) = self.variables.iter_mut().find(|v| v.name == name)
+            && v.unitless != unitless
+        {
+            v.unitless = unitless;
+            self.part_dirty = true;
+        }
+    }
+
+    /// Set the part's default unit. Display and entry scale only — the
+    /// stored mm values are never rewritten.
+    fn set_unit(&mut self, unit: model::Unit) {
+        self.unit = unit;
+        self.part_dirty = true;
+    }
+
     /// Create a standalone user variable (the panel's "+" button):
     /// first free `var{n}` at 1.0 — dimensions clamp at 0.01, so 0 would
     /// be out of range the moment the variable is bound.
     fn add_variable(&mut self) -> String {
         let name = self.next_variable_name();
-        self.variables.push(model::Variable { name: name.clone(), value: 1.0 });
+        self.variables.push(model::Variable { name: name.clone(), value: 1.0, unitless: false });
         self.part_dirty = true;
         name
     }
@@ -1117,6 +1139,7 @@ impl ViewApp {
             self.variables.push(model::Variable {
                 name: name.to_string(),
                 value,
+                unitless: false,
             });
         }
         let mut touched = 0;
@@ -1199,16 +1222,23 @@ impl ViewApp {
         if self.sketch.dimension_var(idx) == Some(typed) {
             return Ok(());
         }
-        // A plain finite number: unbind and set a fixed value. Rust's f64
-        // parser also accepts "inf"/"NaN" — those take the name path
-        // instead; an infinite value must never reach the solver.
-        if let Ok(number) = typed.parse::<f64>()
-            && number.is_finite()
-        {
-            let _ = self.sketch.bind_dimension(idx, None);
-            let _ = self.sketch.set_dimension(idx, number.max(0.01));
-            self.re_solve();
-            return Ok(());
+        // A plain number in the part's unit (or an explicit suffix):
+        // unbind and set a fixed value. "ul" is a count — a dimension
+        // length can't be unitless. Junk falls through to the name path.
+        match model::parse_measure(typed, self.unit) {
+            Ok(model::Measure::Length(number)) if number.is_finite() => {
+                let _ = self.sketch.bind_dimension(idx, None);
+                let _ = self.sketch.set_dimension(idx, number.max(0.01));
+                self.re_solve();
+                return Ok(());
+            }
+            Ok(model::Measure::Unitless(_)) => {
+                let msg = "a dimension can't be unitless (counts live on variables)"
+                    .to_string();
+                self.status_hint = Some((StatusSeverity::Warning, msg.clone()));
+                return Err(msg);
+            }
+            _ => {}
         }
         // A name: create at the dimension's value, or adopt the existing
         // variable's value.
@@ -1223,6 +1253,7 @@ impl ViewApp {
             self.variables.push(model::Variable {
                 name: typed.to_string(),
                 value: current,
+                unitless: false,
             });
         }
         let _ = self.sketch.bind_dimension(idx, Some(typed.to_string()));
@@ -1264,6 +1295,7 @@ impl ViewApp {
         self.file_path = None;
         self.part_name = "Untitled".to_string();
         self.variables.clear();
+        self.unit = model::Unit::Mm;
         self.re_solve();
         // A just-created empty part is not an unsaved change.
         self.part_dirty = false;
@@ -1273,6 +1305,7 @@ impl ViewApp {
     fn save_to_path(&mut self, path: PathBuf) {
         let mut part = model::Part::from_sketch(&self.part_name, &self.sketch);
         part.variables = self.variables.clone();
+        part.unit = self.unit;
         match part.save(&path) {
             Ok(()) => {
                 self.file_path = Some(path);
@@ -1288,6 +1321,7 @@ impl ViewApp {
             Ok(part) => {
                 self.part_name = part.name.clone();
                 self.variables = part.variables.clone();
+                self.unit = part.unit;
                 self.sketch = part.into_first_sketch().unwrap_or_default();
                 self.tool = Tool::None;
                 self.sketch_last_point = None;
@@ -2019,7 +2053,7 @@ impl ViewApp {
                 // direction).
                 arrows: vec![(attach, (dir_x, dir_y))],
                 label_anchor: (outer.0 + 2.0 * dir_x, outer.1 + 2.0 * dir_y),
-                label: format!("R{:.1}", value / 2.0),
+                label: format!("R{} {}", model::format_value(value / 2.0, self.unit), self.unit.suffix()),
             });
         }
         // Circle: the through-center diameter line.
@@ -2039,7 +2073,7 @@ impl ViewApp {
                 attach_a.0 + 4.0 * theta.cos(),
                 attach_a.1 + 4.0 * theta.sin(),
             ),
-            label: format!("⌀{value:.1}"),
+            label: format!("⌀{} {}", model::format_value(value, self.unit), self.unit.suffix()),
         })
     }
 
@@ -2175,7 +2209,10 @@ impl ViewApp {
                         let w = self.sketch.plane.to_world(mid.0 + nx * 4.0, mid.1 + ny * 4.0);
                         [w[0], w[1], w[2]]
                     };
-                    labels.push((format!("{value:.1}"), anchor));
+                    labels.push((
+                        format!("{} {}", model::format_value(value, self.unit), self.unit.suffix()),
+                        anchor,
+                    ));
                 }
                 model::SketchConstraint::Diameter { circle, value, angle, .. } => {
                     match self.diameter_geometry(circle, value, angle) {
@@ -2190,7 +2227,10 @@ impl ViewApp {
                         None => {
                             if let Some(((cu, cv), _)) = self.diameter_target(circle) {
                                 let w = self.sketch.plane.to_world(cu, cv);
-                                labels.push((format!("⌀{value:.1}"), [w[0], w[1], w[2]]));
+                                labels.push((
+                                    format!("⌀{} {}", model::format_value(value, self.unit), self.unit.suffix()),
+                                    [w[0], w[1], w[2]],
+                                ));
                             }
                         }
                     }
@@ -2464,7 +2504,27 @@ impl ViewApp {
                         let mut applies: Vec<(String, f64)> = Vec::new();
                         let mut deletes: Vec<String> = Vec::new();
                         let mut adds: usize = 0;
-                        ui.heading("Variables");
+                        // The DragValue parser is an Fn — it records the
+                        // row's unitless-ness through interior mutability,
+                        // read after the rows loop like applies/deletes.
+                        let unitless_updates = std::cell::RefCell::new(Vec::<(String, bool)>::new());
+                        let ups = &unitless_updates;
+                        let unit = self.unit;
+                        ui.horizontal(|ui| {
+                            ui.heading("Variables");
+                            ui.label("unit");
+                            for (label, unit) in
+                                [("mm", model::Unit::Mm), ("in", model::Unit::In)]
+                            {
+                                let selected = self.unit == unit;
+                                if ui
+                                    .add(egui::Button::new(label).selected(selected))
+                                    .clicked()
+                                {
+                                    self.set_unit(unit);
+                                }
+                            }
+                        });
                         for (row_idx, row) in variables.iter().enumerate() {
                             let bound = constraints
                                 .iter()
@@ -2488,7 +2548,26 @@ impl ViewApp {
                                     let _ = self.rename_variable(&row.name, &typed);
                                 }
                                 let mut val = row.value;
-                                if ui.add(egui::DragValue::new(&mut val).speed(0.5)).changed() {
+                                let row_name = row.name.clone();
+                                let row_unitless = row.unitless;
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut val)
+                                            .speed(0.5)
+                                            .custom_formatter(move |num, _| {
+                                                cell_text(num, unit, row_unitless)
+                                            })
+                                            .custom_parser(move |text| {
+                                                let (v, flag) =
+                                                    parse_cell(text, unit, true, row_unitless)?;
+                                                ups
+                                                    .borrow_mut()
+                                                    .push((row_name.clone(), flag));
+                                                Some(v)
+                                            }),
+                                    )
+                                    .changed()
+                                {
                                     applies.push((row.name.clone(), val));
                                 }
                                 ui.label(format!("{bound} dim"));
@@ -2510,6 +2589,9 @@ impl ViewApp {
                         // frame both land, with distinct generated names.
                         for _ in 0..adds {
                             self.add_variable();
+                        }
+                        for (name, flag) in ups.borrow().iter().cloned() {
+                            self.set_variable_unitless(&name, flag);
                         }
                         ui.separator();
                         for (idx, c) in constraints.iter().enumerate() {
@@ -2540,7 +2622,13 @@ impl ViewApp {
                                             .add(
                                                 egui::DragValue::new(&mut v)
                                                     .speed(0.5)
-                                                    .range(0.01..=f64::MAX),
+                                                    .range(0.01..=f64::MAX)
+                                                    .custom_formatter(move |num, _| {
+                                                        cell_text(num, unit, false)
+                                                    })
+                                                    .custom_parser(move |text| {
+                                                        parse_cell(text, unit, false, false).map(|(v, _)| v)
+                                                    }),
                                             )
                                             .changed()
                                         {
@@ -2577,7 +2665,13 @@ impl ViewApp {
                                             .add(
                                                 egui::DragValue::new(&mut v)
                                                     .speed(0.5)
-                                                    .range(0.01..=f64::MAX),
+                                                    .range(0.01..=f64::MAX)
+                                                    .custom_formatter(move |num, _| {
+                                                        cell_text(num, unit, false)
+                                                    })
+                                                    .custom_parser(move |text| {
+                                                        parse_cell(text, unit, false, false).map(|(v, _)| v)
+                                                    }),
                                             )
                                             .changed()
                                         {
@@ -2854,6 +2948,47 @@ fn click_routes_to_sketch(mode: Mode) -> bool {
 /// A single-line text box whose in-progress text lives in egui's widget
 /// state: a buffer rebuilt from `current` every frame would eat every
 /// keystroke (egui stores the text in the caller's `&mut String`).
+/// A panel value cell's parser: text in the part's unit (or an explicit
+/// suffix) → the stored mm value and whether it is a unitless count.
+/// `allow_ul` is false on dimension cells — a length can't be a count.
+/// `unitless_row`: on a count row a *bare* number stays a count (the
+/// cell shows bare numbers); an explicit length suffix overrides.
+fn parse_cell(
+    text: &str,
+    unit: model::Unit,
+    allow_ul: bool,
+    unitless_row: bool,
+) -> Option<(f64, bool)> {
+    match model::parse_measure(text, unit) {
+        Ok(model::Measure::Length(mm)) => {
+            let bare = !text
+                .trim()
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphabetic());
+            if allow_ul && unitless_row && bare {
+                // A count row edits bare counts: unscaled, whatever the
+                // part's unit. An explicit length suffix overrides.
+                let raw: f64 = text.trim().parse().ok()?;
+                return Some((raw, true));
+            }
+            Some((mm, false))
+        }
+        Ok(model::Measure::Unitless(count)) if allow_ul => Some((count, true)),
+        _ => None,
+    }
+}
+
+/// A panel value cell's formatter: mm stored, the part's unit shown;
+/// a unitless count displays bare (no scaling, no suffix).
+fn cell_text(value: f64, unit: model::Unit, unitless: bool) -> String {
+    if unitless {
+        format!("{value:.1}")
+    } else {
+        model::format_value(value, unit)
+    }
+}
+
 /// Returns the final text when the box commits — focus loss with a
 /// changed value.
 fn retained_text_box(
@@ -3316,12 +3451,32 @@ mod tests {
                 app.variables.push(model::Variable {
                     name: "width".to_string(),
                     value: 50.0,
+                    unitless: false,
                 });
                 app
             });
         harness.run();
         harness.get_by_label("Variables");
         harness.get_by_label("0 dim");
+    }
+
+    #[test]
+    fn unit_dropdown_sets_the_part_unit_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .build_eframe(|_cc| {
+                let mut app = ViewApp::default();
+                app.enter_sketch();
+                app
+            });
+        harness.run();
+        harness.get_by_label("in").click();
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.unit, model::Unit::In, "dropdown set the part unit");
+        assert!(app.part_dirty, "unit change marks the part dirty");
     }
 
     #[test]
@@ -3414,10 +3569,12 @@ mod tests {
         app.variables.push(model::Variable {
             name: "width".to_string(),
             value: 50.0,
+            unitless: false,
         });
         app.variables.push(model::Variable {
             name: "height".to_string(),
             value: 10.0,
+            unitless: false,
         });
 
         assert!(app.rename_variable("width", "plate_w").is_ok());
@@ -3447,6 +3604,7 @@ mod tests {
         app.variables.push(model::Variable {
             name: "width".to_string(),
             value: 50.0,
+            unitless: false,
         });
 
         assert_eq!(app.delete_variable("width"), 1);
@@ -3473,6 +3631,7 @@ mod tests {
         app.variables.push(model::Variable {
             name: "width".to_string(),
             value: 40.0,
+            unitless: false,
         });
         app.part_name = "bracket".to_string();
         let path = std::env::temp_dir().join(format!("cadrs-vars-{}.cadrs", std::process::id()));
@@ -3485,6 +3644,7 @@ mod tests {
             vec![model::Variable {
                 name: "width".to_string(),
                 value: 40.0,
+                unitless: false,
             }],
             "variable table survives the file"
         );
@@ -3503,6 +3663,7 @@ mod tests {
         app.variables.push(model::Variable {
             name: "width".to_string(),
             value: 50.0,
+            unitless: false,
         });
         // Sketch-level Clear keeps the part's variable table.
         app.sketch = model::Sketch::new();
@@ -3510,6 +3671,133 @@ mod tests {
         // Blank part wipes it.
         app.new_part();
         assert!(app.variables.is_empty(), "Blank part wipes variables");
+    }
+
+    #[test]
+    fn suffix_numbers_convert_to_mm() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        assert!(app.bind_by_name(idx, "2cm").is_ok());
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 20.0, .. })), "2cm -> 20 mm");
+        assert!(app.bind_by_name(idx, "1in").is_ok());
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 25.4, .. })), "1in -> 25.4 mm");
+        assert!(app.bind_by_name(idx, "50mm").is_ok());
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 50.0, .. })), "50mm -> 50 mm");
+    }
+
+    #[test]
+    fn bare_number_means_the_part_unit() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        app.set_unit(model::Unit::In);
+        assert!(app.bind_by_name(idx, "2").is_ok());
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 50.8, .. })), "2 in -> 50.8 mm");
+    }
+
+    #[test]
+    fn unitless_on_a_dimension_is_refused() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        assert!(app.bind_by_name(idx, "4ul").is_err());
+        assert!(
+            matches!(app.status_hint, Some((StatusSeverity::Warning, ref m)) if m.contains("unitless")),
+            "refusal names the reason"
+        );
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 30.0, .. })), "value unchanged");
+        assert!(app.variables.is_empty(), "no variable created");
+    }
+
+    #[test]
+    fn suffix_number_does_not_create_variable() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        assert!(app.bind_by_name(idx, "2cm").is_ok());
+        assert!(app.variables.is_empty(), "a suffix number is a value, not a name");
+    }
+
+    #[test]
+    fn unitless_variable_pushes_count_into_dimension() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        app.variables.push(model::Variable {
+            name: "count".to_string(),
+            value: 4.0,
+            unitless: true,
+        });
+        let _ = app.sketch.bind_dimension(idx, Some("count".to_string()));
+        app.apply_variable("count", 6.0);
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 6.0, .. })), "count pushed as mm");
+    }
+
+    #[test]
+    fn dimension_cell_edits_in_the_part_unit() {
+        assert_eq!(cell_text(50.0, model::Unit::Mm, false), "50.0");
+        assert_eq!(cell_text(50.8, model::Unit::In, false), "2.0");
+        // Parser: mm stored, doc unit entered.
+        assert_eq!(parse_cell("2", model::Unit::Mm, false, false), Some((2.0, false)));
+        assert_eq!(parse_cell("2", model::Unit::In, false, false), Some((50.8, false)));
+        assert_eq!(parse_cell("1in", model::Unit::Mm, false, false), Some((25.4, false)));
+        // A dimension cell never takes a count.
+        assert_eq!(parse_cell("4ul", model::Unit::Mm, false, false), None);
+        assert_eq!(parse_cell("junk", model::Unit::Mm, false, false), None);
+    }
+
+    #[test]
+    fn variable_cell_accepts_ul() {
+        assert_eq!(parse_cell("4 ul", model::Unit::Mm, true, false), Some((4.0, true)));
+        assert_eq!(parse_cell("4ul", model::Unit::In, true, false), Some((4.0, true)));
+        assert_eq!(parse_cell("1in", model::Unit::Mm, true, false), Some((25.4, false)));
+        // A unitless row displays its bare count (no unit scaling).
+        assert_eq!(cell_text(4.0, model::Unit::In, true), "4.0");
+        assert_eq!(cell_text(50.8, model::Unit::In, false), "2.0");
+    }
+
+    #[test]
+    fn bare_number_on_a_unitless_row_stays_unitless() {
+        // The cell shows a bare count; retyping "5" must not silently
+        // turn the count into a 5 mm length.
+        assert_eq!(parse_cell("5", model::Unit::Mm, true, true), Some((5.0, true)));
+        assert_eq!(parse_cell(" 6 ", model::Unit::In, true, true), Some((6.0, true)));
+        // An explicit length suffix overrides on purpose.
+        assert_eq!(parse_cell("1in", model::Unit::Mm, true, true), Some((25.4, false)));
+        // A length row is unaffected.
+        assert_eq!(parse_cell("5", model::Unit::Mm, true, false), Some((5.0, false)));
     }
 
     #[test]
@@ -3524,10 +3812,64 @@ mod tests {
     }
 
     #[test]
+    fn set_unit_does_not_touch_stored_values() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        app.set_unit(model::Unit::In);
+        assert_eq!(app.unit, model::Unit::In);
+        assert!(app.part_dirty);
+        assert!(
+            matches!(app.sketch.constraints.get(idx as usize),
+                Some(model::SketchConstraint::Distance { value: 50.0, .. })),
+            "the stored mm value is untouched"
+        );
+    }
+
+    #[test]
+    fn labels_show_the_part_unit() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(50.0, 50.0);
+        let circle = app.sketch.add_circle(c, 5.0);
+        let d = app.sketch.add_point(0.0, 50.0);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter { circle, value: 10.0, var: None, angle: 0.0 });
+        let labels = |app: &ViewApp| -> Vec<String> {
+            app.dimension_labels().into_iter().map(|(t, _)| t).collect()
+        };
+        assert!(labels(&app).iter().any(|t| t == "⌀10.0 mm"), "{:?}", labels(&app));
+        app.set_unit(model::Unit::In);
+        assert!(labels(&app).iter().any(|t| t == "⌀0.4 in"), "{:?}", labels(&app));
+    }
+
+    #[test]
+    fn unit_plumbs_through_part_files() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.set_unit(model::Unit::In);
+        let path = std::env::temp_dir().join(format!("cadrs-unit-plumb-{}.cadrs", std::process::id()));
+        app.save_to_path(path.clone());
+        let fresh = ViewApp::default();
+        let mut fresh = fresh;
+        fresh.open_from_path(path.clone());
+        assert_eq!(fresh.unit, model::Unit::In, "unit rides in the part file");
+        fresh.set_unit(model::Unit::In);
+        fresh.new_part();
+        assert_eq!(fresh.unit, model::Unit::Mm, "new part resets to mm");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn add_variable_skips_taken_names() {
         let mut app = ViewApp::default();
         app.enter_sketch();
-        app.variables.push(model::Variable { name: "var1".to_string(), value: 10.0 });
+        app.variables.push(model::Variable { name: "var1".to_string(), value: 10.0, unitless: false });
         assert_eq!(app.add_variable(), "var2", "var1 taken -> var2");
         // Two adds in one frame both land with distinct names.
         let n2 = app.add_variable();
@@ -3571,6 +3913,7 @@ mod tests {
         app.variables.push(model::Variable {
             name: "width".to_string(),
             value: 40.0,
+            unitless: false,
         });
         // Binding to an existing variable adopts its value.
         assert!(app.bind_by_name(idx, "width").is_ok());
@@ -3598,6 +3941,7 @@ mod tests {
         app.variables.push(model::Variable {
             name: "width".to_string(),
             value: 30.0,
+            unitless: false,
         });
         assert!(app.bind_by_name(idx, "").is_ok(), "clearing unbinds");
         assert_eq!(app.sketch.dimension_var(idx), None);
@@ -3624,6 +3968,7 @@ mod tests {
         app.variables.push(model::Variable {
             name: "width".to_string(),
             value: 30.0,
+            unitless: false,
         });
         app.part_dirty = false;
         assert!(app.bind_by_name(idx, "width").is_ok());
@@ -3659,10 +4004,12 @@ mod tests {
         app.variables.push(model::Variable {
             name: "width".to_string(),
             value: 50.0,
+            unitless: false,
         });
         app.variables.push(model::Variable {
             name: "height".to_string(),
             value: 10.0,
+            unitless: false,
         });
         assert!(app.rename_variable("height", "width").is_err());
         assert!(
@@ -3734,6 +4081,7 @@ mod tests {
         app.variables.push(model::Variable {
             name: "width".to_string(),
             value: 40.0,
+            unitless: false,
         });
 
         // One user action: edit one bound dimension's number.
@@ -5599,11 +5947,11 @@ mod tests {
         app.re_solve();
         let labels = app.dimension_labels();
         assert!(
-            labels.iter().any(|(t, _)| t == "30.0"),
+            labels.iter().any(|(t, _)| t == "30.0 mm"),
             "Distance label text: {labels:?}"
         );
         assert!(
-            labels.iter().any(|(t, _)| t == "⌀50.0"),
+            labels.iter().any(|(t, _)| t == "⌀50.0 mm"),
             "Diameter label text: {labels:?}"
         );
         // The Distance label anchors at the connector midpoint.
@@ -5615,7 +5963,7 @@ mod tests {
             (wa[2] + wb[2]) / 2.0,
         ];
         assert!(
-            labels.iter().any(|(t, w)| t == "30.0" && w.iter().zip(&mid).all(|(x, y)| (x - y).abs() < 1e-9)),
+            labels.iter().any(|(t, w)| t == "30.0 mm" && w.iter().zip(&mid).all(|(x, y)| (x - y).abs() < 1e-9)),
             "Distance label sits at the connector midpoint: {labels:?}"
         );
     }
@@ -5652,7 +6000,7 @@ mod tests {
             "an arc's diameter connector renders finite geometry"
         );
         assert!(
-            app.dimension_labels().iter().any(|(t, _)| t == "R25.0"),
+            app.dimension_labels().iter().any(|(t, _)| t == "R25.0 mm"),
             "an arc's diameter gets its radius label"
         );
     }
@@ -5784,7 +6132,7 @@ mod tests {
         let labels = app.dimension_labels();
         // Midpoint of the dimension line (55, 42) pushed 4 mm along n.
         assert!(
-            labels.iter().any(|(t, w)| t == "50.0"
+            labels.iter().any(|(t, w)| t == "50.0 mm"
                 && ((w[0] - 55.0).abs() < 1e-9 && (w[1] - 46.0).abs() < 1e-9)),
             "label rides the dimension line, clear of it: {labels:?}"
         );
@@ -5812,7 +6160,7 @@ mod tests {
             "degenerate geometry stays finite: {dims:?}"
         );
         assert!(
-            app.dimension_labels().iter().any(|(t, _)| t == "50.0"),
+            app.dimension_labels().iter().any(|(t, _)| t == "50.0 mm"),
             "label still renders at the point"
         );
     }
@@ -6113,7 +6461,7 @@ mod tests {
         assert!(dims.contains(&v(65.0, 40.0)) && dims.contains(&v(15.0, 40.0)));
         // Label outside the circle, past the primary attach point.
         assert!(
-            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0"
+            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0 mm"
                 && ((w[0] - 69.0).abs() < 1e-9 && (w[1] - 40.0).abs() < 1e-9)),
             "label outside the circle: {:?}",
             app.dimension_labels()
@@ -6139,7 +6487,7 @@ mod tests {
         let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
         assert!(dims.contains(&v(40.0, 65.0)) && dims.contains(&v(40.0, 15.0)));
         assert!(
-            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0"
+            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0 mm"
                 && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 69.0).abs() < 1e-9)),
             "label follows the rotation"
         );
@@ -6168,7 +6516,7 @@ mod tests {
         assert!(dims.contains(&v(40.0, 75.0)) && dims.contains(&v(40.0, 65.0)));
         // Label outside, past the leader's outer end.
         assert!(
-            app.dimension_labels().iter().any(|(t, w)| t == "R25.0"
+            app.dimension_labels().iter().any(|(t, w)| t == "R25.0 mm"
                 && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 77.0).abs() < 1e-9)),
             "R label outside the arc: {:?}",
             app.dimension_labels()
@@ -6229,7 +6577,7 @@ mod tests {
             "a zero-radius circle renders no line"
         );
         assert!(
-            app.dimension_labels().iter().any(|(t, w)| t == "⌀0.0"
+            app.dimension_labels().iter().any(|(t, w)| t == "⌀0.0 mm"
                 && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 40.0).abs() < 1e-9)),
             "label still renders at the center"
         );
