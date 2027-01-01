@@ -85,6 +85,10 @@ struct ViewApp {
     /// A tool-armed press on empty space: a drag from here draws the
     /// shape (box-select is off while a drawing tool is armed).
     tool_drag_start: Option<(f64, f64)>,
+    /// The press started ON an existing point (attach-start): its
+    /// no-move release must suppress the click (the start is already
+    /// placed); a mid-shape no-move release must not.
+    tool_drag_attached: bool,
     /// Point being dragged (drag-to-solve).
     dragging: Option<u32>,
     /// Whether the current pointer press has moved beyond click distance.
@@ -157,6 +161,7 @@ impl Default for ViewApp {
             hover: None,
             box_select: None,
             tool_drag_start: None,
+            tool_drag_attached: false,
             dragging: None,
             drag_moved: false,
             was_primary_down: false,
@@ -848,6 +853,7 @@ impl ViewApp {
         self.hover = None;
         self.box_select = None;
         self.tool_drag_start = None;
+        self.tool_drag_attached = false;
     }
 
     /// Complete a rectangle from its first corner to `end` — shared by
@@ -1308,6 +1314,7 @@ impl ViewApp {
         self.hover = None;
         self.box_select = None;
         self.tool_drag_start = None;
+        self.tool_drag_attached = false;
         self.dragging = None;
         self.last_status = None;
         self.file_path = None;
@@ -1449,7 +1456,10 @@ impl ViewApp {
     /// Whether pointer movement drives a gesture this frame (point drag,
     /// box select, or dimension placement).
     fn pointer_move_gate_active(&self) -> bool {
-        self.dragging.is_some() || self.box_select.is_some() || self.dimension_dragging.is_some()
+        self.dragging.is_some()
+            || self.box_select.is_some()
+            || self.dimension_dragging.is_some()
+            || self.tool_drag_start.is_some()
     }
 
     /// Press (test entry): no screen context, so the label pick is off.
@@ -1470,23 +1480,27 @@ impl ViewApp {
         const GRAB: f64 = 8.0; // mm — matches the hover radius
         // Tool-armed press: "draw from here" — it wins over the
         // point-grab below. On an existing point it attaches (the shape
-        // starts there — no duplicate); on empty space a drag from here
-        // draws the shape (box-select is off while a drawing tool is
-        // armed). A no-move press-release falls through to the normal
-        // click.
+        // starts there — no duplicate), unless a shape is already
+        // mid-draw (its far corner/end is being placed); anywhere else
+        // (empty space or near an edge) a drag from here draws the
+        // shape. Box-select is off while a drawing tool is armed. A
+        // no-move press-release falls through to the normal click.
+        let hover = self.hover_target(pos);
         if matches!(self.tool, Tool::Rectangle | Tool::Line) {
-            if let Some(Selection::Point(id)) = self.hover_target(pos) {
+            if self.sketch_last_point.is_none()
+                && let Some(Selection::Point(id)) = hover
+            {
                 // Attach-start: the shape begins at the existing point.
                 self.sketch_last_point = Some(id);
                 self.tool_drag_start = Some(pos);
+                self.tool_drag_attached = true;
                 self.drag_moved = true;
                 return;
             }
-            if self.hover_target(pos).is_none() {
-                self.tool_drag_start = Some(pos);
-                self.drag_moved = false;
-                return;
-            }
+            self.tool_drag_start = Some(pos);
+            self.tool_drag_attached = false;
+            self.drag_moved = false;
+            return;
         }
         self.dragging = self
             .sketch
@@ -1618,6 +1632,7 @@ impl ViewApp {
             let moved = end.is_some_and(|e| {
                 ((e.0 - press.0).powi(2) + (e.1 - press.1).powi(2)).sqrt() > 0.5
             });
+            self.tool_drag_attached = false;
             if moved
                 && matches!(self.tool, Tool::Rectangle | Tool::Line)
                 && let (Some(a), Some(end)) = (self.sketch_last_point.take(), end)
@@ -1639,12 +1654,13 @@ impl ViewApp {
                 self.sketch_dirty = true;
                 return;
             }
-            if self.sketch_last_point.is_some() {
+            if self.tool_drag_attached {
                 // Attach-start without movement: the shape's start is
                 // placed (on the existing point); suppress the click.
+                self.tool_drag_attached = true;
                 self.drag_moved = true;
             } else {
-                // Plain press-release: the click follows.
+                // Mid-shape or plain press-release: the click follows.
                 self.drag_moved = false;
             }
         }
@@ -3394,8 +3410,11 @@ impl eframe::App for ViewApp {
 
         // Drag-to-solve: press near a point grabs it; motion re-solves with
         // that param marked dragged; release ends the drag. Box release is
-        // separate — a box never sets `dragging`.
-        if self.mode == Mode::Sketch && self.tool == Tool::None {
+        // separate — a box never sets `dragging`. A drawing tool (Rectangle
+        // /Line) gets the same pipeline for drag-to-draw.
+        if self.mode == Mode::Sketch
+            && (self.tool == Tool::None || matches!(self.tool, Tool::Rectangle | Tool::Line))
+        {
             if press_started
                 && let Some(plane_pos) = cursor_plane
             {
@@ -4603,6 +4622,78 @@ mod tests {
             (yaw0 - yaw1).abs() < 1e-4,
             "panel resize rotated the model: {yaw0} -> {yaw1}"
         );
+    }
+
+    #[test]
+    fn drag_draws_rectangle_e2e() {
+        // The real event pipeline: arm Rect via the toolbar, then drag
+        // (press → move → release). Pins the dispatch gate — the unit
+        // tests call pointer_press directly and can bypass it.
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Rect").click();
+        harness.run();
+        let press = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2, down: bool| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: down,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        press(&mut harness, egui::Pos2::new(200.0, 150.0), true);
+        // Pointer motion between press and release.
+        harness.event(egui::Event::PointerMoved(egui::Pos2::new(350.0, 260.0)));
+        harness.step();
+        press(&mut harness, egui::Pos2::new(400.0, 300.0), false);
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.sketch.points.len(), 4, "the drag drew the rectangle");
+        assert_eq!(app.sketch.entities.len(), 4);
+        assert_eq!(app.tool, Tool::None, "one-shot disarm");
+    }
+
+    #[test]
+    fn rectangle_two_clicks_e2e() {
+        // Click-click through the real pipeline must keep working once
+        // tool-armed presses are dispatched (the second click must not
+        // be swallowed by the release suppression).
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Rect").click();
+        harness.run();
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(400.0, 300.0));
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.sketch.points.len(), 4, "click-click still completes");
+        assert_eq!(app.sketch.entities.len(), 4);
+        assert_eq!(app.tool, Tool::None);
     }
 
     #[test]
