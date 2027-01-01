@@ -2558,7 +2558,8 @@ impl ViewApp {
                                                 cell_text(num, unit, row_unitless)
                                             })
                                             .custom_parser(move |text| {
-                                                let (v, flag) = parse_cell(text, unit, true)?;
+                                                let (v, flag) =
+                                                    parse_cell(text, unit, true, row_unitless)?;
                                                 ups
                                                     .borrow_mut()
                                                     .push((row_name.clone(), flag));
@@ -2626,7 +2627,7 @@ impl ViewApp {
                                                         cell_text(num, unit, false)
                                                     })
                                                     .custom_parser(move |text| {
-                                                        parse_cell(text, unit, false).map(|(v, _)| v)
+                                                        parse_cell(text, unit, false, false).map(|(v, _)| v)
                                                     }),
                                             )
                                             .changed()
@@ -2669,7 +2670,7 @@ impl ViewApp {
                                                         cell_text(num, unit, false)
                                                     })
                                                     .custom_parser(move |text| {
-                                                        parse_cell(text, unit, false).map(|(v, _)| v)
+                                                        parse_cell(text, unit, false, false).map(|(v, _)| v)
                                                     }),
                                             )
                                             .changed()
@@ -2950,9 +2951,29 @@ fn click_routes_to_sketch(mode: Mode) -> bool {
 /// A panel value cell's parser: text in the part's unit (or an explicit
 /// suffix) → the stored mm value and whether it is a unitless count.
 /// `allow_ul` is false on dimension cells — a length can't be a count.
-fn parse_cell(text: &str, unit: model::Unit, allow_ul: bool) -> Option<(f64, bool)> {
+/// `unitless_row`: on a count row a *bare* number stays a count (the
+/// cell shows bare numbers); an explicit length suffix overrides.
+fn parse_cell(
+    text: &str,
+    unit: model::Unit,
+    allow_ul: bool,
+    unitless_row: bool,
+) -> Option<(f64, bool)> {
     match model::parse_measure(text, unit) {
-        Ok(model::Measure::Length(mm)) => Some((mm, false)),
+        Ok(model::Measure::Length(mm)) => {
+            let bare = !text
+                .trim()
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphabetic());
+            if allow_ul && unitless_row && bare {
+                // A count row edits bare counts: unscaled, whatever the
+                // part's unit. An explicit length suffix overrides.
+                let raw: f64 = text.trim().parse().ok()?;
+                return Some((raw, true));
+            }
+            Some((mm, false))
+        }
         Ok(model::Measure::Unitless(count)) if allow_ul => Some((count, true)),
         _ => None,
     }
@@ -3749,22 +3770,34 @@ mod tests {
         assert_eq!(cell_text(50.0, model::Unit::Mm, false), "50.0");
         assert_eq!(cell_text(50.8, model::Unit::In, false), "2.0");
         // Parser: mm stored, doc unit entered.
-        assert_eq!(parse_cell("2", model::Unit::Mm, false), Some((2.0, false)));
-        assert_eq!(parse_cell("2", model::Unit::In, false), Some((50.8, false)));
-        assert_eq!(parse_cell("1in", model::Unit::Mm, false), Some((25.4, false)));
+        assert_eq!(parse_cell("2", model::Unit::Mm, false, false), Some((2.0, false)));
+        assert_eq!(parse_cell("2", model::Unit::In, false, false), Some((50.8, false)));
+        assert_eq!(parse_cell("1in", model::Unit::Mm, false, false), Some((25.4, false)));
         // A dimension cell never takes a count.
-        assert_eq!(parse_cell("4ul", model::Unit::Mm, false), None);
-        assert_eq!(parse_cell("junk", model::Unit::Mm, false), None);
+        assert_eq!(parse_cell("4ul", model::Unit::Mm, false, false), None);
+        assert_eq!(parse_cell("junk", model::Unit::Mm, false, false), None);
     }
 
     #[test]
     fn variable_cell_accepts_ul() {
-        assert_eq!(parse_cell("4 ul", model::Unit::Mm, true), Some((4.0, true)));
-        assert_eq!(parse_cell("4ul", model::Unit::In, true), Some((4.0, true)));
-        assert_eq!(parse_cell("1in", model::Unit::Mm, true), Some((25.4, false)));
+        assert_eq!(parse_cell("4 ul", model::Unit::Mm, true, false), Some((4.0, true)));
+        assert_eq!(parse_cell("4ul", model::Unit::In, true, false), Some((4.0, true)));
+        assert_eq!(parse_cell("1in", model::Unit::Mm, true, false), Some((25.4, false)));
         // A unitless row displays its bare count (no unit scaling).
         assert_eq!(cell_text(4.0, model::Unit::In, true), "4.0");
         assert_eq!(cell_text(50.8, model::Unit::In, false), "2.0");
+    }
+
+    #[test]
+    fn bare_number_on_a_unitless_row_stays_unitless() {
+        // The cell shows a bare count; retyping "5" must not silently
+        // turn the count into a 5 mm length.
+        assert_eq!(parse_cell("5", model::Unit::Mm, true, true), Some((5.0, true)));
+        assert_eq!(parse_cell(" 6 ", model::Unit::In, true, true), Some((6.0, true)));
+        // An explicit length suffix overrides on purpose.
+        assert_eq!(parse_cell("1in", model::Unit::Mm, true, true), Some((25.4, false)));
+        // A length row is unaffected.
+        assert_eq!(parse_cell("5", model::Unit::Mm, true, false), Some((5.0, false)));
     }
 
     #[test]
