@@ -118,6 +118,9 @@ struct ViewApp {
     /// The part's named variables (the panel table); saved into the part
     /// file and kept on load.
     variables: Vec<model::Variable>,
+    /// The part's default measurement unit (entry + display scale only;
+    /// storage stays mm).
+    unit: model::Unit,
     /// Transient user-facing hint (a refusal message); cleared by the
     /// next solve.
     status_hint: Option<(StatusSeverity, String)>,
@@ -137,6 +140,7 @@ impl Default for ViewApp {
             dimension_first: None,
             dimension_dragging: None,
             variables: Vec::new(),
+            unit: model::Unit::Mm,
             status_hint: None,
             // First-frame overlay upload: the sketch_dirty gate in ui()
             // must pass at startup so the origin marker draws immediately.
@@ -1096,6 +1100,13 @@ impl ViewApp {
         unreachable!()
     }
 
+    /// Set the part's default unit. Display and entry scale only — the
+    /// stored mm values are never rewritten.
+    fn set_unit(&mut self, unit: model::Unit) {
+        self.unit = unit;
+        self.part_dirty = true;
+    }
+
     /// Create a standalone user variable (the panel's "+" button):
     /// first free `var{n}` at 1.0 — dimensions clamp at 0.01, so 0 would
     /// be out of range the moment the variable is bound.
@@ -1266,6 +1277,7 @@ impl ViewApp {
         self.file_path = None;
         self.part_name = "Untitled".to_string();
         self.variables.clear();
+        self.unit = model::Unit::Mm;
         self.re_solve();
         // A just-created empty part is not an unsaved change.
         self.part_dirty = false;
@@ -1275,6 +1287,7 @@ impl ViewApp {
     fn save_to_path(&mut self, path: PathBuf) {
         let mut part = model::Part::from_sketch(&self.part_name, &self.sketch);
         part.variables = self.variables.clone();
+        part.unit = self.unit;
         match part.save(&path) {
             Ok(()) => {
                 self.file_path = Some(path);
@@ -1290,6 +1303,7 @@ impl ViewApp {
             Ok(part) => {
                 self.part_name = part.name.clone();
                 self.variables = part.variables.clone();
+                self.unit = part.unit;
                 self.sketch = part.into_first_sketch().unwrap_or_default();
                 self.tool = Tool::None;
                 self.sketch_last_point = None;
@@ -2021,7 +2035,7 @@ impl ViewApp {
                 // direction).
                 arrows: vec![(attach, (dir_x, dir_y))],
                 label_anchor: (outer.0 + 2.0 * dir_x, outer.1 + 2.0 * dir_y),
-                label: format!("R{:.1}", value / 2.0),
+                label: format!("R{} {}", model::format_value(value / 2.0, self.unit), self.unit.suffix()),
             });
         }
         // Circle: the through-center diameter line.
@@ -2041,7 +2055,7 @@ impl ViewApp {
                 attach_a.0 + 4.0 * theta.cos(),
                 attach_a.1 + 4.0 * theta.sin(),
             ),
-            label: format!("⌀{value:.1}"),
+            label: format!("⌀{} {}", model::format_value(value, self.unit), self.unit.suffix()),
         })
     }
 
@@ -2177,7 +2191,10 @@ impl ViewApp {
                         let w = self.sketch.plane.to_world(mid.0 + nx * 4.0, mid.1 + ny * 4.0);
                         [w[0], w[1], w[2]]
                     };
-                    labels.push((format!("{value:.1}"), anchor));
+                    labels.push((
+                        format!("{} {}", model::format_value(value, self.unit), self.unit.suffix()),
+                        anchor,
+                    ));
                 }
                 model::SketchConstraint::Diameter { circle, value, angle, .. } => {
                     match self.diameter_geometry(circle, value, angle) {
@@ -2192,7 +2209,10 @@ impl ViewApp {
                         None => {
                             if let Some(((cu, cv), _)) = self.diameter_target(circle) {
                                 let w = self.sketch.plane.to_world(cu, cv);
-                                labels.push((format!("⌀{value:.1}"), [w[0], w[1], w[2]]));
+                                labels.push((
+                                    format!("⌀{} {}", model::format_value(value, self.unit), self.unit.suffix()),
+                                    [w[0], w[1], w[2]],
+                                ));
                             }
                         }
                     }
@@ -2466,7 +2486,21 @@ impl ViewApp {
                         let mut applies: Vec<(String, f64)> = Vec::new();
                         let mut deletes: Vec<String> = Vec::new();
                         let mut adds: usize = 0;
-                        ui.heading("Variables");
+                        ui.horizontal(|ui| {
+                            ui.heading("Variables");
+                            ui.label("unit");
+                            for (label, unit) in
+                                [("mm", model::Unit::Mm), ("in", model::Unit::In)]
+                            {
+                                let selected = self.unit == unit;
+                                if ui
+                                    .add(egui::Button::new(label).selected(selected))
+                                    .clicked()
+                                {
+                                    self.set_unit(unit);
+                                }
+                            }
+                        });
                         for (row_idx, row) in variables.iter().enumerate() {
                             let bound = constraints
                                 .iter()
@@ -3328,6 +3362,25 @@ mod tests {
     }
 
     #[test]
+    fn unit_dropdown_sets_the_part_unit_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .build_eframe(|_cc| {
+                let mut app = ViewApp::default();
+                app.enter_sketch();
+                app
+            });
+        harness.run();
+        harness.get_by_label("in").click();
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.unit, model::Unit::In, "dropdown set the part unit");
+        assert!(app.part_dirty, "unit change marks the part dirty");
+    }
+
+    #[test]
     fn add_variable_button_renders_e2e() {
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(1024.0, 768.0))
@@ -3530,6 +3583,60 @@ mod tests {
         assert_eq!(app.variables.len(), 1, "row created");
         assert_eq!(app.variables[0].value, 1.0, "default 1.0 (dims clamp at 0.01)");
         assert!(app.part_dirty, "creation marks the part dirty");
+    }
+
+    #[test]
+    fn set_unit_does_not_touch_stored_values() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        app.set_unit(model::Unit::In);
+        assert_eq!(app.unit, model::Unit::In);
+        assert!(app.part_dirty);
+        assert!(
+            matches!(app.sketch.constraints.get(idx as usize),
+                Some(model::SketchConstraint::Distance { value: 50.0, .. })),
+            "the stored mm value is untouched"
+        );
+    }
+
+    #[test]
+    fn labels_show_the_part_unit() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(50.0, 50.0);
+        let circle = app.sketch.add_circle(c, 5.0);
+        let d = app.sketch.add_point(0.0, 50.0);
+        app.sketch
+            .add_constraint(model::SketchConstraint::Diameter { circle, value: 10.0, var: None, angle: 0.0 });
+        let labels = |app: &ViewApp| -> Vec<String> {
+            app.dimension_labels().into_iter().map(|(t, _)| t).collect()
+        };
+        assert!(labels(&app).iter().any(|t| t == "⌀10.0 mm"), "{:?}", labels(&app));
+        app.set_unit(model::Unit::In);
+        assert!(labels(&app).iter().any(|t| t == "⌀0.4 in"), "{:?}", labels(&app));
+    }
+
+    #[test]
+    fn unit_plumbs_through_part_files() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.set_unit(model::Unit::In);
+        let path = std::env::temp_dir().join(format!("cadrs-unit-plumb-{}.cadrs", std::process::id()));
+        app.save_to_path(path.clone());
+        let fresh = ViewApp::default();
+        let mut fresh = fresh;
+        fresh.open_from_path(path.clone());
+        assert_eq!(fresh.unit, model::Unit::In, "unit rides in the part file");
+        fresh.set_unit(model::Unit::In);
+        fresh.new_part();
+        assert_eq!(fresh.unit, model::Unit::Mm, "new part resets to mm");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -5614,11 +5721,11 @@ mod tests {
         app.re_solve();
         let labels = app.dimension_labels();
         assert!(
-            labels.iter().any(|(t, _)| t == "30.0"),
+            labels.iter().any(|(t, _)| t == "30.0 mm"),
             "Distance label text: {labels:?}"
         );
         assert!(
-            labels.iter().any(|(t, _)| t == "⌀50.0"),
+            labels.iter().any(|(t, _)| t == "⌀50.0 mm"),
             "Diameter label text: {labels:?}"
         );
         // The Distance label anchors at the connector midpoint.
@@ -5630,7 +5737,7 @@ mod tests {
             (wa[2] + wb[2]) / 2.0,
         ];
         assert!(
-            labels.iter().any(|(t, w)| t == "30.0" && w.iter().zip(&mid).all(|(x, y)| (x - y).abs() < 1e-9)),
+            labels.iter().any(|(t, w)| t == "30.0 mm" && w.iter().zip(&mid).all(|(x, y)| (x - y).abs() < 1e-9)),
             "Distance label sits at the connector midpoint: {labels:?}"
         );
     }
@@ -5667,7 +5774,7 @@ mod tests {
             "an arc's diameter connector renders finite geometry"
         );
         assert!(
-            app.dimension_labels().iter().any(|(t, _)| t == "R25.0"),
+            app.dimension_labels().iter().any(|(t, _)| t == "R25.0 mm"),
             "an arc's diameter gets its radius label"
         );
     }
@@ -5799,7 +5906,7 @@ mod tests {
         let labels = app.dimension_labels();
         // Midpoint of the dimension line (55, 42) pushed 4 mm along n.
         assert!(
-            labels.iter().any(|(t, w)| t == "50.0"
+            labels.iter().any(|(t, w)| t == "50.0 mm"
                 && ((w[0] - 55.0).abs() < 1e-9 && (w[1] - 46.0).abs() < 1e-9)),
             "label rides the dimension line, clear of it: {labels:?}"
         );
@@ -5827,7 +5934,7 @@ mod tests {
             "degenerate geometry stays finite: {dims:?}"
         );
         assert!(
-            app.dimension_labels().iter().any(|(t, _)| t == "50.0"),
+            app.dimension_labels().iter().any(|(t, _)| t == "50.0 mm"),
             "label still renders at the point"
         );
     }
@@ -6128,7 +6235,7 @@ mod tests {
         assert!(dims.contains(&v(65.0, 40.0)) && dims.contains(&v(15.0, 40.0)));
         // Label outside the circle, past the primary attach point.
         assert!(
-            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0"
+            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0 mm"
                 && ((w[0] - 69.0).abs() < 1e-9 && (w[1] - 40.0).abs() < 1e-9)),
             "label outside the circle: {:?}",
             app.dimension_labels()
@@ -6154,7 +6261,7 @@ mod tests {
         let v = |x: f64, y: f64| [x as f32, y as f32, 0.0];
         assert!(dims.contains(&v(40.0, 65.0)) && dims.contains(&v(40.0, 15.0)));
         assert!(
-            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0"
+            app.dimension_labels().iter().any(|(t, w)| t == "⌀50.0 mm"
                 && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 69.0).abs() < 1e-9)),
             "label follows the rotation"
         );
@@ -6183,7 +6290,7 @@ mod tests {
         assert!(dims.contains(&v(40.0, 75.0)) && dims.contains(&v(40.0, 65.0)));
         // Label outside, past the leader's outer end.
         assert!(
-            app.dimension_labels().iter().any(|(t, w)| t == "R25.0"
+            app.dimension_labels().iter().any(|(t, w)| t == "R25.0 mm"
                 && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 77.0).abs() < 1e-9)),
             "R label outside the arc: {:?}",
             app.dimension_labels()
@@ -6244,7 +6351,7 @@ mod tests {
             "a zero-radius circle renders no line"
         );
         assert!(
-            app.dimension_labels().iter().any(|(t, w)| t == "⌀0.0"
+            app.dimension_labels().iter().any(|(t, w)| t == "⌀0.0 mm"
                 && ((w[0] - 40.0).abs() < 1e-9 && (w[1] - 40.0).abs() < 1e-9)),
             "label still renders at the center"
         );
