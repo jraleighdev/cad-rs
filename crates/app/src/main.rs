@@ -5205,6 +5205,51 @@ mod tests {
     }
 
     #[test]
+    fn dense_edges_pick_nearest_and_off_picks_nothing() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a1 = app.sketch.add_point(0.0, 10.0);
+        let b1 = app.sketch.add_point(50.0, 10.0);
+        let line1 = app.sketch.add_line(a1, b1);
+        let a2 = app.sketch.add_point(0.0, 12.0);
+        let b2 = app.sketch.add_point(50.0, 12.0);
+        let _line2 = app.sketch.add_line(a2, b2);
+        app.tool = Tool::None;
+        // The bands are tighter than the old 8 mm at the default camera.
+        let (entity_mm, _) = app.pick_radii_mm((25.0, 11.0));
+        assert!(entity_mm < 8.0, "entity band tightened (was 8 mm), got {entity_mm}");
+        // Between the two edges: nearest wins (tie favors the first).
+        assert_eq!(app.hover_target((25.0, 11.0)), Some(Selection::Line(line1)));
+        // Clear of both by half again the band: nothing picks (inside
+        // the old 8 mm radius — the headline case from the screenshot).
+        assert_eq!(app.hover_target((25.0, 12.0 + entity_mm * 1.5)), None);
+    }
+
+    #[test]
+    fn point_beats_edge_outside_its_pixel_band() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        // A point 1.5 entity-bands off the line — inside the OLD 8 mm
+        // radius, outside the new entity band (but inside its own,
+        // larger point band).
+        let (entity_mm, point_mm) = app.pick_radii_mm((25.0, 0.0));
+        let lone = app.sketch.add_point(25.0, entity_mm * 1.5);
+        assert!(entity_mm * 1.5 < 8.0, "the point sits inside the old radius");
+        app.tool = Tool::None;
+        // Hovering the edge's midpoint selects the EDGE, not the point.
+        assert_eq!(app.hover_target((25.0, 0.0)), Some(Selection::Line(line)));
+        // The point itself is still selectable within its own band:
+        // a quarter point-band below it (closer to the point than to
+        // the line, and the line is outside the entity band there).
+        assert!(
+            matches!(app.hover_target((25.0, entity_mm * 1.5 - point_mm * 0.25)), Some(Selection::Point(id)) if id == lone)
+        );
+    }
+
+    #[test]
     fn rectangle_tool_two_corners_makes_constrained_rect() {
         let mut app = ViewApp::default();
         app.enter_sketch();
