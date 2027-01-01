@@ -152,7 +152,7 @@ fn dimension_bound_to_unknown_variable_rejected() {
         version: model::part::PART_VERSION,
         name: "t".into(),
         features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![sk] }],
-        variables: vec![model::Variable { name: "width".into(), value: 10.0, unitless: false }],
+        variables: vec![model::Variable { name: "width".into(), value: 10.0, unitless: false, unit: None }],
         unit: model::Unit::Mm,
     }
 ;
@@ -174,7 +174,7 @@ fn binding_to_declared_variable_accepted() {
         version: model::part::PART_VERSION,
         name: "t".into(),
         features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![sk] }],
-        variables: vec![model::Variable { name: "width".into(), value: 50.0, unitless: false }],
+        variables: vec![model::Variable { name: "width".into(), value: 50.0, unitless: false, unit: None }],
         unit: model::Unit::Mm,
     }
 ;
@@ -189,7 +189,7 @@ fn standalone_variable_without_bindings_accepted() {
         version: model::part::PART_VERSION,
         name: "t".into(),
         features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![valid_sketch()] }],
-        variables: vec![model::Variable { name: "spare".into(), value: 1.0, unitless: false }],
+        variables: vec![model::Variable { name: "spare".into(), value: 1.0, unitless: false, unit: None }],
         unit: model::Unit::Mm,
     }
 ;

@@ -45,6 +45,62 @@ fn non_finite_is_refused() {
 }
 
 #[test]
+fn resolved_unit_folds_the_two_fields() {
+    use model::VarUnit;
+    let v = |unitless: bool, unit: Option<Unit>| Variable {
+        name: "x".into(),
+        value: 1.0,
+        unitless,
+        unit,
+    };
+    assert_eq!(v(false, None).resolved_unit(), VarUnit::Default);
+    assert_eq!(v(false, Some(Unit::In)).resolved_unit(), VarUnit::Length(Unit::In));
+    assert_eq!(v(true, None).resolved_unit(), VarUnit::Count);
+    // The count flag wins — a row can't be both.
+    assert_eq!(v(true, Some(Unit::Mm)).resolved_unit(), VarUnit::Count);
+}
+
+#[test]
+fn variable_unit_field_roundtrips() {
+    let mut part = Part::from_sketch("t", &Default::default());
+    part.variables = vec![Variable {
+        name: "w".into(),
+        value: 10.0,
+        unitless: false,
+        unit: Some(Unit::In),
+    }];
+    let path = temp_file("varunit");
+    part.save(&path).unwrap();
+    let loaded = Part::load(&path).unwrap();
+    assert_eq!(loaded.variables[0].unit, Some(Unit::In));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn old_unitless_file_still_counts() {
+    use model::VarUnit;
+    let value: serde_json::Value = serde_json::from_str(
+        r#"{"cadrs_version": 1, "name": "old", "features": [],
+            "variables": [{"name": "count", "value": 4.0, "unitless": true}]}"#,
+    )
+    .unwrap();
+    let part: Part = serde_json::from_value(value).unwrap();
+    assert!(matches!(part.variables[0].resolved_unit(), VarUnit::Count));
+}
+
+#[test]
+fn old_variable_without_either_loads_default() {
+    use model::VarUnit;
+    let value: serde_json::Value = serde_json::from_str(
+        r#"{"cadrs_version": 1, "name": "old", "features": [],
+            "variables": [{"name": "width", "value": 10.0}]}"#,
+    )
+    .unwrap();
+    let part: Part = serde_json::from_value(value).unwrap();
+    assert!(matches!(part.variables[0].resolved_unit(), VarUnit::Default));
+}
+
+#[test]
 fn format_value_scales_to_the_unit() {
     assert_eq!(format_value(50.8, Unit::Mm), "50.8");
     assert_eq!(format_value(50.8, Unit::In), "2.0");
@@ -80,7 +136,12 @@ fn old_file_without_unit_loads() {
 #[test]
 fn variable_unitless_roundtrips() {
     let mut part = Part::from_sketch("t", &Default::default());
-    part.variables = vec![Variable { name: "count".into(), value: 4.0, unitless: true }];
+    part.variables = vec![Variable {
+        name: "count".into(),
+        value: 4.0,
+        unitless: true,
+        unit: None,
+    }];
     let path = temp_file("unitless");
     part.save(&path).unwrap();
     let loaded = Part::load(&path).unwrap();

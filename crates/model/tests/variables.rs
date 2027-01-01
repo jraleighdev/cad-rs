@@ -358,6 +358,7 @@ fn part_variables_roundtrip() {
         name: "width".to_string(),
         value: 50.0,
         unitless: false,
+        unit: None,
     }];
     let json = serde_json::to_string_pretty(&part).unwrap();
     let back: Part = serde_json::from_str(&json).unwrap();

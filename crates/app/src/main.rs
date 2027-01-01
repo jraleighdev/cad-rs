@@ -1100,12 +1100,18 @@ impl ViewApp {
         unreachable!()
     }
 
-    /// Flag a variable as a unitless count (or back to a length); only a
-    /// real change marks the part dirty.
-    fn set_variable_unitless(&mut self, name: &str, unitless: bool) {
+    /// Set a variable row's unit (the row dropdown): `unit` + the
+    /// count flag together; only a real change marks the part dirty.
+    fn set_variable_unit(
+        &mut self,
+        name: &str,
+        unit: Option<model::Unit>,
+        unitless: bool,
+    ) {
         if let Some(v) = self.variables.iter_mut().find(|v| v.name == name)
-            && v.unitless != unitless
+            && (v.unit != unit || v.unitless != unitless)
         {
+            v.unit = unit;
             v.unitless = unitless;
             self.part_dirty = true;
         }
@@ -1123,7 +1129,7 @@ impl ViewApp {
     /// be out of range the moment the variable is bound.
     fn add_variable(&mut self) -> String {
         let name = self.next_variable_name();
-        self.variables.push(model::Variable { name: name.clone(), value: 1.0, unitless: false });
+        self.variables.push(model::Variable { name: name.clone(), value: 1.0, unitless: false, unit: None });
         self.part_dirty = true;
         name
     }
@@ -1140,6 +1146,7 @@ impl ViewApp {
                 name: name.to_string(),
                 value,
                 unitless: false,
+                unit: None,
             });
         }
         let mut touched = 0;
@@ -1254,6 +1261,7 @@ impl ViewApp {
                 name: typed.to_string(),
                 value: current,
                 unitless: false,
+                unit: None,
             });
         }
         let _ = self.sketch.bind_dimension(idx, Some(typed.to_string()));
@@ -2507,8 +2515,9 @@ impl ViewApp {
                         // The DragValue parser is an Fn — it records the
                         // row's unitless-ness through interior mutability,
                         // read after the rows loop like applies/deletes.
-                        let unitless_updates = std::cell::RefCell::new(Vec::<(String, bool)>::new());
-                        let ups = &unitless_updates;
+                        let ups = std::cell::RefCell::new(Vec::<(String, Option<model::Unit>, bool)>::new());
+                        let ups = &ups;
+                        let mut unit_choices: Vec<(String, Option<model::Unit>, bool)> = Vec::new();
                         let unit = self.unit;
                         ui.horizontal(|ui| {
                             ui.heading("Variables");
@@ -2549,20 +2558,21 @@ impl ViewApp {
                                 }
                                 let mut val = row.value;
                                 let row_name = row.name.clone();
-                                let row_unitless = row.unitless;
+                                let row_unit = row.resolved_unit();
+                                let row_unit_field = row.unit;
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut val)
                                             .speed(0.5)
                                             .custom_formatter(move |num, _| {
-                                                cell_text(num, unit, row_unitless)
+                                                cell_text(num, row_unit, unit)
                                             })
                                             .custom_parser(move |text| {
                                                 let (v, flag) =
-                                                    parse_cell(text, unit, true, row_unitless)?;
+                                                    parse_cell(text, row_unit, true, unit)?;
                                                 ups
                                                     .borrow_mut()
-                                                    .push((row_name.clone(), flag));
+                                                    .push((row_name.clone(), row_unit_field, flag));
                                                 Some(v)
                                             }),
                                     )
@@ -2571,6 +2581,28 @@ impl ViewApp {
                                     applies.push((row.name.clone(), val));
                                 }
                                 ui.label(format!("{bound} dim"));
+                                // Per-row unit: def follows the part,
+                                // mm/in pin a length unit, ul is a count.
+                                for (label, choice_unit, choice_ul) in [
+                                    ("def", None, false),
+                                    ("mm", Some(model::Unit::Mm), false),
+                                    ("in", Some(model::Unit::In), false),
+                                    ("ul", None, true),
+                                ] {
+                                    let selected = row.resolved_unit() == match choice_ul {
+                                        true => model::VarUnit::Count,
+                                        false => match choice_unit {
+                                            Some(u) => model::VarUnit::Length(u),
+                                            None => model::VarUnit::Default,
+                                        },
+                                    };
+                                    if ui
+                                        .add(egui::Button::new(label).selected(selected))
+                                        .clicked()
+                                    {
+                                        unit_choices.push((row.name.clone(), choice_unit, choice_ul));
+                                    }
+                                }
                                 if ui.button("X").clicked() {
                                     deletes.push(row.name.clone());
                                 }
@@ -2590,8 +2622,11 @@ impl ViewApp {
                         for _ in 0..adds {
                             self.add_variable();
                         }
-                        for (name, flag) in ups.borrow().iter().cloned() {
-                            self.set_variable_unitless(&name, flag);
+                        for (name, row_unit, flag) in ups.borrow().iter().cloned() {
+                            self.set_variable_unit(&name, row_unit, flag);
+                        }
+                        for (name, choice_unit, choice_ul) in unit_choices {
+                            self.set_variable_unit(&name, choice_unit, choice_ul);
                         }
                         ui.separator();
                         for (idx, c) in constraints.iter().enumerate() {
@@ -2624,10 +2659,11 @@ impl ViewApp {
                                                     .speed(0.5)
                                                     .range(0.01..=f64::MAX)
                                                     .custom_formatter(move |num, _| {
-                                                        cell_text(num, unit, false)
+                                                        cell_text(num, model::VarUnit::Length(unit), unit)
                                                     })
                                                     .custom_parser(move |text| {
-                                                        parse_cell(text, unit, false, false).map(|(v, _)| v)
+                                                        parse_cell(text, model::VarUnit::Length(unit), false, unit)
+                                                            .map(|(v, _)| v)
                                                     }),
                                             )
                                             .changed()
@@ -2667,10 +2703,11 @@ impl ViewApp {
                                                     .speed(0.5)
                                                     .range(0.01..=f64::MAX)
                                                     .custom_formatter(move |num, _| {
-                                                        cell_text(num, unit, false)
+                                                        cell_text(num, model::VarUnit::Length(unit), unit)
                                                     })
                                                     .custom_parser(move |text| {
-                                                        parse_cell(text, unit, false, false).map(|(v, _)| v)
+                                                        parse_cell(text, model::VarUnit::Length(unit), false, unit)
+                                                            .map(|(v, _)| v)
                                                     }),
                                             )
                                             .changed()
@@ -2948,27 +2985,31 @@ fn click_routes_to_sketch(mode: Mode) -> bool {
 /// A single-line text box whose in-progress text lives in egui's widget
 /// state: a buffer rebuilt from `current` every frame would eat every
 /// keystroke (egui stores the text in the caller's `&mut String`).
-/// A panel value cell's parser: text in the part's unit (or an explicit
-/// suffix) → the stored mm value and whether it is a unitless count.
-/// `allow_ul` is false on dimension cells — a length can't be a count.
-/// `unitless_row`: on a count row a *bare* number stays a count (the
-/// cell shows bare numbers); an explicit length suffix overrides.
+/// A panel value cell's parser: text in the row's resolved unit (or an
+/// explicit suffix) → the stored mm value and whether it is a unitless
+/// count. `allow_ul` is false on dimension cells — a length can't be a
+/// count. On a count row a *bare* number stays a count (the cell shows
+/// bare numbers); an explicit length suffix overrides.
 fn parse_cell(
     text: &str,
-    unit: model::Unit,
+    var_unit: model::VarUnit,
     allow_ul: bool,
-    unitless_row: bool,
+    part_unit: model::Unit,
 ) -> Option<(f64, bool)> {
-    match model::parse_measure(text, unit) {
+    let default = match var_unit {
+        model::VarUnit::Default | model::VarUnit::Count => part_unit,
+        model::VarUnit::Length(u) => u,
+    };
+    match model::parse_measure(text, default) {
         Ok(model::Measure::Length(mm)) => {
             let bare = !text
                 .trim()
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_alphabetic());
-            if allow_ul && unitless_row && bare {
+            if allow_ul && var_unit == model::VarUnit::Count && bare {
                 // A count row edits bare counts: unscaled, whatever the
-                // part's unit. An explicit length suffix overrides.
+                // units. An explicit length suffix overrides.
                 let raw: f64 = text.trim().parse().ok()?;
                 return Some((raw, true));
             }
@@ -2979,19 +3020,23 @@ fn parse_cell(
     }
 }
 
-/// A panel value cell's formatter: mm stored, the part's unit shown;
-/// a unitless count displays as a bare integer (you can tell it's a
-/// UL, not a length).
-fn cell_text(value: f64, unit: model::Unit, unitless: bool) -> String {
-    if unitless {
-        format!("{value:.0}")
-    } else {
-        model::format_value(value, unit)
+/// A panel value cell's formatter: mm stored, the row's resolved unit
+/// shown — `Default` follows the part's unit, `Length(u)` pins one, a
+/// count displays as a bare integer (you can tell it's a UL).
+fn cell_text(value: f64, var_unit: model::VarUnit, part_unit: model::Unit) -> String {
+    match var_unit {
+        model::VarUnit::Default => model::format_value(value, part_unit),
+        model::VarUnit::Length(u) => model::format_value(value, u),
+        model::VarUnit::Count => format!("{value:.0}"),
     }
 }
 
 /// Returns the final text when the box commits — focus loss with a
-/// changed value.
+/// changed value. Title of the right properties panel (formerly the
+/// Dimensions window): a single-line text box whose in-progress text
+/// lives in egui's widget state — a buffer rebuilt from `current` every
+/// frame would eat every keystroke (egui stores the text in the
+/// caller's `&mut String`).
 fn retained_text_box(
     ui: &mut egui::Ui,
     key: egui::Id,
@@ -3453,12 +3498,42 @@ mod tests {
                     name: "width".to_string(),
                     value: 50.0,
                     unitless: false,
+                    unit: None,
                 });
                 app
             });
         harness.run();
         harness.get_by_label("Variables");
         harness.get_by_label("0 dim");
+    }
+
+    #[test]
+    fn variable_row_unit_dropdown_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .build_eframe(|_cc| {
+                let mut app = ViewApp::default();
+                app.enter_sketch();
+                app.add_variable();
+                app
+            });
+        harness.run();
+        // "in" matches the part-level button too — the row's is the
+        // second in document order (heading first, rows after).
+        harness.get_all_by_label("in").last().unwrap().click();
+        harness.run();
+        {
+            let app = harness.state();
+            assert_eq!(app.variables[0].unit, Some(model::Unit::In), "row pinned to in");
+            assert!(app.part_dirty, "row unit change marks the part dirty");
+        }
+        // "ul" is unique (the part selector has no count choice).
+        harness.get_by_label("ul").click();
+        harness.run();
+        let app = harness.state();
+        assert!(app.variables[0].unitless, "row switched to a count");
     }
 
     #[test]
@@ -3571,11 +3646,13 @@ mod tests {
             name: "width".to_string(),
             value: 50.0,
             unitless: false,
+            unit: None,
         });
         app.variables.push(model::Variable {
             name: "height".to_string(),
             value: 10.0,
             unitless: false,
+            unit: None,
         });
 
         assert!(app.rename_variable("width", "plate_w").is_ok());
@@ -3606,6 +3683,7 @@ mod tests {
             name: "width".to_string(),
             value: 50.0,
             unitless: false,
+            unit: None,
         });
 
         assert_eq!(app.delete_variable("width"), 1);
@@ -3633,6 +3711,7 @@ mod tests {
             name: "width".to_string(),
             value: 40.0,
             unitless: false,
+            unit: None,
         });
         app.part_name = "bracket".to_string();
         let path = std::env::temp_dir().join(format!("cadrs-vars-{}.cadrs", std::process::id()));
@@ -3646,6 +3725,7 @@ mod tests {
                 name: "width".to_string(),
                 value: 40.0,
                 unitless: false,
+                unit: None,
             }],
             "variable table survives the file"
         );
@@ -3665,6 +3745,7 @@ mod tests {
             name: "width".to_string(),
             value: 50.0,
             unitless: false,
+            unit: None,
         });
         // Sketch-level Clear keeps the part's variable table.
         app.sketch = model::Sketch::new();
@@ -3759,6 +3840,7 @@ mod tests {
             name: "count".to_string(),
             value: 4.0,
             unitless: true,
+            unit: None,
         });
         let _ = app.sketch.bind_dimension(idx, Some("count".to_string()));
         app.apply_variable("count", 6.0);
@@ -3768,38 +3850,113 @@ mod tests {
 
     #[test]
     fn dimension_cell_edits_in_the_part_unit() {
-        assert_eq!(cell_text(50.0, model::Unit::Mm, false), "50.0");
-        assert_eq!(cell_text(50.8, model::Unit::In, false), "2.0");
+        use model::VarUnit;
+        assert_eq!(cell_text(50.0, VarUnit::Length(model::Unit::Mm), model::Unit::Mm), "50.0");
+        assert_eq!(cell_text(50.8, VarUnit::Length(model::Unit::In), model::Unit::Mm), "2.0");
         // Parser: mm stored, doc unit entered.
-        assert_eq!(parse_cell("2", model::Unit::Mm, false, false), Some((2.0, false)));
-        assert_eq!(parse_cell("2", model::Unit::In, false, false), Some((50.8, false)));
-        assert_eq!(parse_cell("1in", model::Unit::Mm, false, false), Some((25.4, false)));
+        assert_eq!(
+            parse_cell("2", VarUnit::Length(model::Unit::Mm), false, model::Unit::Mm),
+            Some((2.0, false))
+        );
+        assert_eq!(
+            parse_cell("2", VarUnit::Length(model::Unit::In), false, model::Unit::Mm),
+            Some((50.8, false))
+        );
+        assert_eq!(
+            parse_cell("1in", VarUnit::Length(model::Unit::Mm), false, model::Unit::Mm),
+            Some((25.4, false))
+        );
         // A dimension cell never takes a count.
-        assert_eq!(parse_cell("4ul", model::Unit::Mm, false, false), None);
-        assert_eq!(parse_cell("junk", model::Unit::Mm, false, false), None);
+        assert_eq!(
+            parse_cell("4ul", VarUnit::Length(model::Unit::Mm), false, model::Unit::Mm),
+            None
+        );
+        assert_eq!(
+            parse_cell("junk", VarUnit::Length(model::Unit::Mm), false, model::Unit::Mm),
+            None
+        );
     }
 
     #[test]
     fn variable_cell_accepts_ul() {
-        assert_eq!(parse_cell("4 ul", model::Unit::Mm, true, false), Some((4.0, true)));
-        assert_eq!(parse_cell("4ul", model::Unit::In, true, false), Some((4.0, true)));
-        assert_eq!(parse_cell("1in", model::Unit::Mm, true, false), Some((25.4, false)));
-        // A unitless row displays its bare count as an integer (you can
+        use model::VarUnit;
+        assert_eq!(
+            parse_cell("4 ul", VarUnit::Default, true, model::Unit::Mm),
+            Some((4.0, true))
+        );
+        assert_eq!(
+            parse_cell("4ul", VarUnit::Default, true, model::Unit::In),
+            Some((4.0, true))
+        );
+        assert_eq!(
+            parse_cell("1in", VarUnit::Default, true, model::Unit::Mm),
+            Some((25.4, false))
+        );
+        // A count row displays its bare count as an integer (you can
         // tell it's a UL, not a length).
-        assert_eq!(cell_text(4.0, model::Unit::In, true), "4");
-        assert_eq!(cell_text(50.8, model::Unit::In, false), "2.0");
+        assert_eq!(cell_text(4.0, VarUnit::Count, model::Unit::In), "4");
+        assert_eq!(cell_text(50.8, VarUnit::Default, model::Unit::In), "2.0");
     }
 
     #[test]
     fn bare_number_on_a_unitless_row_stays_unitless() {
+        use model::VarUnit;
         // The cell shows a bare count; retyping "5" must not silently
         // turn the count into a 5 mm length.
-        assert_eq!(parse_cell("5", model::Unit::Mm, true, true), Some((5.0, true)));
-        assert_eq!(parse_cell(" 6 ", model::Unit::In, true, true), Some((6.0, true)));
+        assert_eq!(parse_cell("5", VarUnit::Count, true, model::Unit::Mm), Some((5.0, true)));
+        assert_eq!(parse_cell(" 6 ", VarUnit::Count, true, model::Unit::In), Some((6.0, true)));
         // An explicit length suffix overrides on purpose.
-        assert_eq!(parse_cell("1in", model::Unit::Mm, true, true), Some((25.4, false)));
+        assert_eq!(parse_cell("1in", VarUnit::Count, true, model::Unit::Mm), Some((25.4, false)));
         // A length row is unaffected.
-        assert_eq!(parse_cell("5", model::Unit::Mm, true, false), Some((5.0, false)));
+        assert_eq!(
+            parse_cell("5", VarUnit::Default, true, model::Unit::Mm),
+            Some((5.0, false))
+        );
+    }
+
+    #[test]
+    fn pinned_variable_display_ignores_part_unit() {
+        use model::VarUnit;
+        // A row pinned to inches shows inches on an mm part, and the
+        // part's unit does not touch it.
+        assert_eq!(cell_text(50.8, VarUnit::Length(model::Unit::In), model::Unit::Mm), "2.0");
+        assert_eq!(cell_text(50.8, VarUnit::Length(model::Unit::In), model::Unit::In), "2.0");
+    }
+
+    #[test]
+    fn pinned_variable_entry_uses_row_unit() {
+        use model::VarUnit;
+        // "2" on an in-pinned row stores 50.8 mm even on an mm part.
+        assert_eq!(
+            parse_cell("2", VarUnit::Length(model::Unit::In), true, model::Unit::Mm),
+            Some((50.8, false))
+        );
+        // Bare on an mm-pinned row scales by the row's unit, not the part's.
+        assert_eq!(
+            parse_cell("2", VarUnit::Length(model::Unit::Mm), true, model::Unit::In),
+            Some((2.0, false))
+        );
+    }
+
+    #[test]
+    fn set_variable_unit_does_not_touch_values() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.variables.push(model::Variable {
+            name: "w".to_string(),
+            value: 50.0,
+            unitless: false,
+            unit: None,
+        });
+        app.set_variable_unit("w", Some(model::Unit::Mm), false);
+        app.set_variable_unit("w", None, true);
+        assert_eq!(app.variables[0].value, 50.0, "stored value untouched");
+        assert!(app.variables[0].unitless, "ul state set");
+        assert!(app.part_dirty);
+        // No-op commit: not dirty.
+        app.part_dirty = false;
+        app.set_variable_unit("w", None, true);
+        assert!(!app.part_dirty, "same choice commits nothing");
     }
 
     #[test]
@@ -3871,7 +4028,7 @@ mod tests {
     fn add_variable_skips_taken_names() {
         let mut app = ViewApp::default();
         app.enter_sketch();
-        app.variables.push(model::Variable { name: "var1".to_string(), value: 10.0, unitless: false });
+        app.variables.push(model::Variable { name: "var1".to_string(), value: 10.0, unitless: false, unit: None });
         assert_eq!(app.add_variable(), "var2", "var1 taken -> var2");
         // Two adds in one frame both land with distinct names.
         let n2 = app.add_variable();
@@ -3916,6 +4073,7 @@ mod tests {
             name: "width".to_string(),
             value: 40.0,
             unitless: false,
+            unit: None,
         });
         // Binding to an existing variable adopts its value.
         assert!(app.bind_by_name(idx, "width").is_ok());
@@ -3944,6 +4102,7 @@ mod tests {
             name: "width".to_string(),
             value: 30.0,
             unitless: false,
+            unit: None,
         });
         assert!(app.bind_by_name(idx, "").is_ok(), "clearing unbinds");
         assert_eq!(app.sketch.dimension_var(idx), None);
@@ -3971,6 +4130,7 @@ mod tests {
             name: "width".to_string(),
             value: 30.0,
             unitless: false,
+            unit: None,
         });
         app.part_dirty = false;
         assert!(app.bind_by_name(idx, "width").is_ok());
@@ -4007,11 +4167,13 @@ mod tests {
             name: "width".to_string(),
             value: 50.0,
             unitless: false,
+            unit: None,
         });
         app.variables.push(model::Variable {
             name: "height".to_string(),
             value: 10.0,
             unitless: false,
+            unit: None,
         });
         assert!(app.rename_variable("height", "width").is_err());
         assert!(
@@ -4084,6 +4246,7 @@ mod tests {
             name: "width".to_string(),
             value: 40.0,
             unitless: false,
+            unit: None,
         });
 
         // One user action: edit one bound dimension's number.
