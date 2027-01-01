@@ -1103,11 +1103,11 @@ impl ViewApp {
     /// Flag a variable as a unitless count (or back to a length); only a
     /// real change marks the part dirty.
     fn set_variable_unitless(&mut self, name: &str, unitless: bool) {
-        if let Some(v) = self.variables.iter_mut().find(|v| v.name == name) {
-            if v.unitless != unitless {
-                v.unitless = unitless;
-                self.part_dirty = true;
-            }
+        if let Some(v) = self.variables.iter_mut().find(|v| v.name == name)
+            && v.unitless != unitless
+        {
+            v.unitless = unitless;
+            self.part_dirty = true;
         }
     }
 
