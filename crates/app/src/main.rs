@@ -2581,28 +2581,38 @@ impl ViewApp {
                                     applies.push((row.name.clone(), val));
                                 }
                                 ui.label(format!("{bound} dim"));
-                                // Per-row unit: def follows the part,
-                                // mm/in pin a length unit, ul is a count.
-                                for (label, choice_unit, choice_ul) in [
-                                    ("def", None, false),
-                                    ("mm", Some(model::Unit::Mm), false),
-                                    ("in", Some(model::Unit::In), false),
-                                    ("ul", None, true),
-                                ] {
-                                    let selected = row.resolved_unit() == match choice_ul {
-                                        true => model::VarUnit::Count,
-                                        false => match choice_unit {
-                                            Some(u) => model::VarUnit::Length(u),
-                                            None => model::VarUnit::Default,
-                                        },
-                                    };
-                                    if ui
-                                        .add(egui::Button::new(label).selected(selected))
-                                        .clicked()
-                                    {
-                                        unit_choices.push((row.name.clone(), choice_unit, choice_ul));
-                                    }
-                                }
+                                // Per-row unit combo: def follows the
+                                // part, mm/in pin a length unit, ul is a
+                                // count. (Radio buttons took too much
+                                // row space.)
+                                let current = match row.resolved_unit() {
+                                    model::VarUnit::Default => "def",
+                                    model::VarUnit::Length(model::Unit::Mm) => "mm",
+                                    model::VarUnit::Length(model::Unit::In) => "in",
+                                    model::VarUnit::Count => "ul",
+                                };
+                                egui::ComboBox::from_id_salt(("var_unit", row_idx))
+                                    .selected_text(current)
+                                    .width(44.0)
+                                    .show_ui(ui, |ui| {
+                                        for (label, choice_unit, choice_ul) in [
+                                            ("def", None, false),
+                                            ("mm", Some(model::Unit::Mm), false),
+                                            ("in", Some(model::Unit::In), false),
+                                            ("ul", None, true),
+                                        ] {
+                                            if ui
+                                                .selectable_label(current == label, label)
+                                                .clicked()
+                                            {
+                                                unit_choices.push((
+                                                    row.name.clone(),
+                                                    choice_unit,
+                                                    choice_ul,
+                                                ));
+                                            }
+                                        }
+                                    });
                                 if ui.button("X").clicked() {
                                     deletes.push(row.name.clone());
                                 }
@@ -3520,8 +3530,14 @@ mod tests {
                 app
             });
         harness.run();
-        // "in" matches the part-level button too — the row's is the
-        // second in document order (heading first, rows after).
+        // The row's combo is a Role::ComboBox node whose value is the
+        // current choice ("def") — unique regardless of the part-level
+        // buttons.
+        use egui_kittest::kittest::By;
+        harness.get(By::new().value("def")).click();
+        harness.run();
+        // The popup items render in a later layer than the part-level
+        // "in" button — the row's item is the last match.
         harness.get_all_by_label("in").last().unwrap().click();
         harness.run();
         {
@@ -3529,7 +3545,10 @@ mod tests {
             assert_eq!(app.variables[0].unit, Some(model::Unit::In), "row pinned to in");
             assert!(app.part_dirty, "row unit change marks the part dirty");
         }
-        // "ul" is unique (the part selector has no count choice).
+        // Reopen the combo — its value filter keeps it distinct from the
+        // part's plain "in" button.
+        harness.get(By::new().value("in")).click();
+        harness.run();
         harness.get_by_label("ul").click();
         harness.run();
         let app = harness.state();

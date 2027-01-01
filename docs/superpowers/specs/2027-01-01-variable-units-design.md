@@ -63,9 +63,10 @@ with a single enum field — would need a custom deserializer for the old
   where `VarUnit { Default, Length(Unit), Count }` — the app matches on
   this instead of reading two fields (consumed by display, entry, and
   the equations slice later).
-- Row dropdown: four buttons in the row (`def` `mm` `in` `ul`),
-  `.selected()` style, deferred through the panel's pattern calling
-  `set_variable_unit(name, choice)`:
+- Row dropdown: an `egui::ComboBox` per row (`selected_text` shows the
+  current choice; items def/mm/in/ul), deferred through the panel's
+  pattern calling `set_variable_unit(name, choice)` (changed 2027-01-01
+  from four buttons per the user's space feedback):
   - def → `unit: None, unitless: false`
   - mm/in → `unit: Some(u), unitless: false`
   - ul → `unit: None, unitless: true`
