@@ -1815,7 +1815,9 @@ impl ViewApp {
 
     /// Screen pixels per plane millimeter at `pos`, measured through the
     /// same projection the label pick uses — the pick band matches what
-    /// you see at any zoom, on the tilted plane (min of both axes).
+    /// you see at any zoom, on the tilted plane. Min of both axes: with
+    /// plane-distance picking, min keeps hover reachable along the
+    /// foreshortened axis (the other axis may then exceed the budget).
     fn px_per_mm_at(&self, pos: (f64, f64)) -> f64 {
         let rect = self.viewport_rect.unwrap_or_else(pick_fallback_rect);
         let origin = self.sketch.plane.to_world(pos.0, pos.1);
@@ -5213,13 +5215,16 @@ mod tests {
         let line1 = app.sketch.add_line(a1, b1);
         let a2 = app.sketch.add_point(0.0, 12.0);
         let b2 = app.sketch.add_point(50.0, 12.0);
-        let _line2 = app.sketch.add_line(a2, b2);
+        let line2 = app.sketch.add_line(a2, b2);
         app.tool = Tool::None;
         // The bands are tighter than the old 8 mm at the default camera.
         let (entity_mm, _) = app.pick_radii_mm((25.0, 11.0));
         assert!(entity_mm < 8.0, "entity band tightened (was 8 mm), got {entity_mm}");
-        // Between the two edges: nearest wins (tie favors the first).
-        assert_eq!(app.hover_target((25.0, 11.0)), Some(Selection::Line(line1)));
+        // Between the two edges: nearest wins at genuinely unequal
+        // distances (the mirror probe pins the other direction — an
+        // exact tie would only prove iteration order).
+        assert_eq!(app.hover_target((25.0, 10.4)), Some(Selection::Line(line1)));
+        assert_eq!(app.hover_target((25.0, 11.6)), Some(Selection::Line(line2)));
         // Clear of both by half again the band: nothing picks (inside
         // the old 8 mm radius — the headline case from the screenshot).
         assert_eq!(app.hover_target((25.0, 12.0 + entity_mm * 1.5)), None);
