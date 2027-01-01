@@ -1085,6 +1085,27 @@ impl ViewApp {
         self.part_dirty = true;
     }
 
+    /// The first free `var{n}` name, n >= 1 (reuse after delete is fine).
+    fn next_variable_name(&self) -> String {
+        for n in 1.. {
+            let name = format!("var{n}");
+            if !self.variables.iter().any(|v| v.name == name) {
+                return name;
+            }
+        }
+        unreachable!()
+    }
+
+    /// Create a standalone user variable (the panel's "+" button):
+    /// first free `var{n}` at 1.0 — dimensions clamp at 0.01, so 0 would
+    /// be out of range the moment the variable is bound.
+    fn add_variable(&mut self) -> String {
+        let name = self.next_variable_name();
+        self.variables.push(model::Variable { name: name.clone(), value: 1.0 });
+        self.part_dirty = true;
+        name
+    }
+
     /// Set variable `name` to `value` (creating it if new) and push the
     /// number into every dimension in the live sketch bound to it, then
     /// re-solve once. Returns how many dimensions were touched — the
@@ -2442,6 +2463,7 @@ impl ViewApp {
                         // name (renameable), value, bound-dimension count, delete.
                         let mut applies: Vec<(String, f64)> = Vec::new();
                         let mut deletes: Vec<String> = Vec::new();
+                        let mut adds: usize = 0;
                         ui.heading("Variables");
                         for (row_idx, row) in variables.iter().enumerate() {
                             let bound = constraints
@@ -2475,11 +2497,19 @@ impl ViewApp {
                                 }
                             });
                         }
+                        if ui.button("+").clicked() {
+                            adds += 1;
+                        }
                         for (name, val) in applies {
                             self.apply_variable(&name, val);
                         }
                         for name in deletes {
                             self.delete_variable(&name);
+                        }
+                        // Deferred like the rows: two "+" clicks in one
+                        // frame both land, with distinct generated names.
+                        for _ in 0..adds {
+                            self.add_variable();
                         }
                         ui.separator();
                         for (idx, c) in constraints.iter().enumerate() {
@@ -3295,6 +3325,31 @@ mod tests {
     }
 
     #[test]
+    fn add_variable_button_renders_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .build_eframe(|_cc| {
+                let mut app = ViewApp::default();
+                app.enter_sketch();
+                app
+            });
+        harness.run();
+        harness.get_by_label("+").click();
+        harness.run();
+        let app = harness.state();
+        assert_eq!(
+            app.variables
+                .iter()
+                .filter(|v| v.name == "var1" && v.value == 1.0)
+                .count(),
+            1,
+            "the + button created the standalone variable"
+        );
+    }
+
+    #[test]
     fn edits_mark_part_dirty() {
         let mut app = ViewApp::default();
         app.enter_sketch();
@@ -3455,6 +3510,32 @@ mod tests {
         // Blank part wipes it.
         app.new_part();
         assert!(app.variables.is_empty(), "Blank part wipes variables");
+    }
+
+    #[test]
+    fn add_variable_creates_standalone_row() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let name = app.add_variable();
+        assert_eq!(name, "var1", "first free name");
+        assert_eq!(app.variables.len(), 1, "row created");
+        assert_eq!(app.variables[0].value, 1.0, "default 1.0 (dims clamp at 0.01)");
+        assert!(app.part_dirty, "creation marks the part dirty");
+    }
+
+    #[test]
+    fn add_variable_skips_taken_names() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.variables.push(model::Variable { name: "var1".to_string(), value: 10.0 });
+        assert_eq!(app.add_variable(), "var2", "var1 taken -> var2");
+        // Two adds in one frame both land with distinct names.
+        let n2 = app.add_variable();
+        assert_eq!(n2, "var3");
+        // Delete frees the name again — no var2/var3 gap left behind.
+        assert_eq!(app.delete_variable("var3"), 0);
+        assert_eq!(app.delete_variable("var2"), 0);
+        assert_eq!(app.add_variable(), "var2", "first free n, reused after delete");
     }
 
     #[test]
