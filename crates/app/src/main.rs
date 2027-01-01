@@ -2980,10 +2980,11 @@ fn parse_cell(
 }
 
 /// A panel value cell's formatter: mm stored, the part's unit shown;
-/// a unitless count displays bare (no scaling, no suffix).
+/// a unitless count displays as a bare integer (you can tell it's a
+/// UL, not a length).
 fn cell_text(value: f64, unit: model::Unit, unitless: bool) -> String {
     if unitless {
-        format!("{value:.1}")
+        format!("{value:.0}")
     } else {
         model::format_value(value, unit)
     }
@@ -3783,8 +3784,9 @@ mod tests {
         assert_eq!(parse_cell("4 ul", model::Unit::Mm, true, false), Some((4.0, true)));
         assert_eq!(parse_cell("4ul", model::Unit::In, true, false), Some((4.0, true)));
         assert_eq!(parse_cell("1in", model::Unit::Mm, true, false), Some((25.4, false)));
-        // A unitless row displays its bare count (no unit scaling).
-        assert_eq!(cell_text(4.0, model::Unit::In, true), "4.0");
+        // A unitless row displays its bare count as an integer (you can
+        // tell it's a UL, not a length).
+        assert_eq!(cell_text(4.0, model::Unit::In, true), "4");
         assert_eq!(cell_text(50.8, model::Unit::In, false), "2.0");
     }
 
