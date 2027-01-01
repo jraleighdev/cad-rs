@@ -1604,7 +1604,7 @@ impl ViewApp {
         self.dragging = None;
         // Drag-draw completes on release; the same-frame click is
         // suppressed (drag_moved stays up until the next press recomputes it).
-        if let Some(_) = self.tool_drag_start.take() {
+        if self.tool_drag_start.take().is_some() {
             if self.drag_moved && matches!(self.tool, Tool::Rectangle) {
                 if let (Some(a), Some(end)) = (self.sketch_last_point.take(), end) {
                     self.complete_rectangle(a, end);
