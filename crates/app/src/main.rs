@@ -82,6 +82,9 @@ struct ViewApp {
     hover: Option<Selection>,
     /// In-progress rubber-band selection box, plane coords (start, cursor).
     box_select: Option<((f64, f64), (f64, f64))>,
+    /// A tool-armed press on empty space: a drag from here draws the
+    /// shape (box-select is off while a drawing tool is armed).
+    tool_drag_start: Option<(f64, f64)>,
     /// Point being dragged (drag-to-solve).
     dragging: Option<u32>,
     /// Whether the current pointer press has moved beyond click distance.
@@ -153,6 +156,7 @@ impl Default for ViewApp {
             selected: Vec::new(),
             hover: None,
             box_select: None,
+            tool_drag_start: None,
             dragging: None,
             drag_moved: false,
             was_primary_down: false,
@@ -843,6 +847,38 @@ impl ViewApp {
         self.selected.clear();
         self.hover = None;
         self.box_select = None;
+        self.tool_drag_start = None;
+    }
+
+    /// Complete a rectangle from its first corner to `end` — shared by
+    /// the click path and drag-to-draw. Shared endpoints join the edges
+    /// (no coincidences needed); H/V keep it rectangular under later
+    /// dimension edits. One-shot: the completed rectangle disarms.
+    fn complete_rectangle(&mut self, a: u32, end: (f64, f64)) {
+        let (au, av) = self.sketch.point_pos(a);
+        let c = self.sketch.add_point(end.0, av);
+        let d = self.sketch.add_point(au, end.1);
+        // Snap the far corner, but never onto this rectangle's own
+        // fresh corners.
+        let b = self.add_point_snapped(end, &[a, c, d]);
+        let ab = self.sketch.add_line(a, c);
+        let bc = self.sketch.add_line(c, b);
+        let cd = self.sketch.add_line(b, d);
+        let da = self.sketch.add_line(d, a);
+        let _ = self
+            .sketch
+            .add_constraint(model::SketchConstraint::Horizontal { line: ab });
+        let _ = self
+            .sketch
+            .add_constraint(model::SketchConstraint::Vertical { line: bc });
+        let _ = self
+            .sketch
+            .add_constraint(model::SketchConstraint::Horizontal { line: cd });
+        let _ = self
+            .sketch
+            .add_constraint(model::SketchConstraint::Vertical { line: da });
+        self.tool = Tool::None;
+        self.re_solve();
     }
 
     /// Handle a primary click in sketch mode at plane coordinates.
@@ -887,34 +923,7 @@ impl ViewApp {
                     self.sketch_last_point = Some(self.add_point_snapped(pos, &[]));
                 } else {
                     let a = self.sketch_last_point.take().unwrap();
-                    let (au, av) = self.sketch.point_pos(a);
-                    let (bu, bv) = (pos.0, pos.1);
-                    let c = self.sketch.add_point(bu, av);
-                    let d = self.sketch.add_point(au, bv);
-                    // Snap the far corner, but never onto this
-                    // rectangle's own fresh corners.
-                    let b = self.add_point_snapped((bu, bv), &[a, c, d]);
-                    // Shared endpoints join the edges (no coincidences needed);
-                    // H/V keep it rectangular under later dimension edits.
-                    let ab = self.sketch.add_line(a, c);
-                    let bc = self.sketch.add_line(c, b);
-                    let cd = self.sketch.add_line(b, d);
-                    let da = self.sketch.add_line(d, a);
-                    let _ = self
-                        .sketch
-                        .add_constraint(model::SketchConstraint::Horizontal { line: ab });
-                    let _ = self
-                        .sketch
-                        .add_constraint(model::SketchConstraint::Vertical { line: bc });
-                    let _ = self
-                        .sketch
-                        .add_constraint(model::SketchConstraint::Horizontal { line: cd });
-                    let _ = self
-                        .sketch
-                        .add_constraint(model::SketchConstraint::Vertical { line: da });
-                    // One-shot: completed rectangle disarms.
-                    self.tool = Tool::None;
-                    self.re_solve();
+                    self.complete_rectangle(a, pos);
                 }
             }
             Tool::Polygon => {
@@ -1298,6 +1307,7 @@ impl ViewApp {
         self.selected.clear();
         self.hover = None;
         self.box_select = None;
+        self.tool_drag_start = None;
         self.dragging = None;
         self.last_status = None;
         self.file_path = None;
@@ -1482,6 +1492,19 @@ impl ViewApp {
         self.drag_moved = self.dragging.is_some()
             || self.box_select.is_some()
             || self.dimension_dragging.is_some();
+        // Tool-armed empty press: a drag from here draws the shape
+        // (box-select is off while a drawing tool is armed). The first
+        // corner is placed on the first movement; a no-move press-
+        // release falls through to the normal click.
+        if matches!(self.tool, Tool::Rectangle)
+            && self.dragging.is_none()
+            && self.dimension_dragging.is_none()
+            && self.hover_target(pos).is_none()
+        {
+            self.tool_drag_start = Some(pos);
+            self.drag_moved = false;
+            return;
+        }
         if self.dragging.is_none()
             && self.dimension_dragging.is_none()
             && self.hover_target(pos).is_none()
@@ -1496,6 +1519,18 @@ impl ViewApp {
     /// Pointer motion: point-drag re-solves live; box drag extends the box;
     /// a dimension drag re-places the dimension (display-only).
     fn pointer_move(&mut self, pos: (f64, f64)) {
+        // Drag-draw: the first movement places the tool's starting
+        // point; the existing rubber-band preview takes over from it.
+        if let Some(start) = self.tool_drag_start
+            && self.sketch_last_point.is_none()
+            && ((start.0 - pos.0).powi(2) + (start.1 - pos.1).powi(2)).sqrt() > 0.5
+        {
+            let a = self.add_point_snapped(start, &[]);
+            self.sketch_last_point = Some(a);
+        }
+        if self.tool_drag_start.is_some() && self.sketch_last_point.is_some() {
+            self.drag_moved = true;
+        }
         if let Some(idx) = self.dimension_dragging {
             self.drag_moved = true;
             match self.sketch.constraints.get(idx as usize) {
@@ -1567,6 +1602,19 @@ impl ViewApp {
     fn pointer_release(&mut self, end: Option<(f64, f64)>) {
         let grabbed = self.dimension_dragging.take().is_some();
         self.dragging = None;
+        // Drag-draw completes on release; the same-frame click is
+        // suppressed (drag_moved stays up until the next press recomputes it).
+        if let Some(_) = self.tool_drag_start.take() {
+            if self.drag_moved && matches!(self.tool, Tool::Rectangle) {
+                if let (Some(a), Some(end)) = (self.sketch_last_point.take(), end) {
+                    self.complete_rectangle(a, end);
+                }
+                self.drag_moved = true;
+                self.sketch_dirty = true;
+                return;
+            }
+            self.drag_moved = false;
+        }
         if let Some((start, stored_end)) = self.box_select.take() {
             // A box that never moved is just an empty click — deselect.
             if self.drag_moved {
@@ -4760,6 +4808,86 @@ mod tests {
         // Orbit (3D) mode: no sketch tools.
         app.mode = Mode::Orbit;
         assert!(toolbar_tools(app.mode).is_empty());
+    }
+
+    #[test]
+    fn drag_draws_rectangle() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_move((30.0, 20.0));
+        app.pointer_move((60.0, 30.0));
+        app.pointer_release(Some((60.0, 30.0)));
+        assert_eq!(app.sketch.points.len(), 4, "drag drew the rectangle");
+        assert_eq!(app.sketch.entities.len(), 4, "4 edges");
+        let h = app.sketch.constraints.iter().filter(|c| matches!(c, model::SketchConstraint::Horizontal { .. })).count();
+        let v = app.sketch.constraints.iter().filter(|c| matches!(c, model::SketchConstraint::Vertical { .. })).count();
+        assert_eq!(h, 2);
+        assert_eq!(v, 2);
+        assert_eq!(app.tool, Tool::None, "one-shot disarm after drag");
+    }
+
+    #[test]
+    fn no_move_press_still_clicks() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        // Real event sequence for a plain click: press, release, click.
+        app.pointer_press((10.0, 10.0));
+        app.pointer_release(Some((10.0, 10.0)));
+        app.click((10.0, 10.0), false);
+        // The first corner is placed, the tool stays armed for the
+        // second corner, no lines.
+        assert_eq!(app.sketch.points.len(), 1);
+        assert_eq!(app.sketch.entities.len(), 0);
+        assert_eq!(app.tool, Tool::Rectangle);
+        // And the second click completes it as today.
+        app.click((60.0, 30.0), false);
+        assert_eq!(app.sketch.points.len(), 4);
+        assert_eq!(app.sketch.entities.len(), 4);
+        assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
+    fn drag_rectangle_snaps_far_corner() {
+        // Seed an existing point at (60,30) via a line drawn elsewhere.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let seed = app.sketch.add_point(60.0, 30.0);
+        app.tool = Tool::Rectangle;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_move((60.0, 30.0));
+        app.pointer_release(Some((60.0, 30.0)));
+        // Attachment is modeled as a new far corner coincident to the
+        // seed (same as the click path): seed + 4 corners.
+        assert_eq!(app.sketch.points.len(), 5);
+        let far = app
+            .sketch
+            .constraints
+            .iter()
+            .find_map(|c| match c {
+                model::SketchConstraint::Coincident { a, b }
+                    if *a == seed || *b == seed =>
+                {
+                    Some(if *a == seed { *b } else { *a })
+                }
+                _ => None,
+            })
+            .expect("far corner coincident to the seed");
+        let lines: Vec<(u32, u32)> = app
+            .sketch
+            .entities
+            .iter()
+            .filter_map(|e| match e {
+                model::SketchEntity::Line { p1, p2, .. } => Some((*p1, *p2)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            lines.iter().any(|(p1, p2)| (*p1 == far || *p2 == far)),
+            "an edge meets the snapped far corner"
+        );
     }
 
     #[test]
