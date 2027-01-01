@@ -20,6 +20,11 @@ fn pick_fallback_rect() -> egui::Rect {
     egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0))
 }
 
+/// Point-marker radii in plane mm (visual tweak; the user tuned these
+/// down from 3/4).
+const POINT_MARKER: f64 = 1.5;
+const POINT_MARKER_SELECTED: f64 = 2.0;
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("cad-rs"),
@@ -403,9 +408,9 @@ impl ViewApp {
             for p in &self.sketch.points {
                 let (x, y) = self.sketch.point_pos(p.id);
                 let r = if self.selected.contains(&Selection::Point(p.id)) {
-                    3.0
+                    POINT_MARKER_SELECTED
                 } else {
-                    2.0
+                    POINT_MARKER
                 };
                 let dest = if self.selected.contains(&Selection::Point(p.id)) {
                     &mut highlighted
@@ -6125,17 +6130,23 @@ mod tests {
         let dist = |p: &[f32; 3]| ((p[0] - 10.0_f32).powi(2) + (p[1] - 10.0_f32).powi(2)).sqrt();
         let segs: Vec<_> = g.highlighted.iter().filter(|p| near(p)).collect();
         assert!(!segs.is_empty(), "marker drawn");
-        // No marker endpoint at the exact center (an X cross would have those);
-        // the innermost dot ring sits at 0.1 × marker radius (0.3 at the
-        // selected size), so the threshold stays below that.
+        // No marker endpoint at the exact center (an X cross would have
+        // those). The innermost dot ring sits at 0.1 × marker radius, so
+        // the threshold is ratio-based and tracks any future size.
+        let threshold = crate::POINT_MARKER_SELECTED * 0.05;
         assert!(
-            segs.iter().all(|p| dist(p) > 0.25),
+            segs.iter().all(|p| dist(p) > threshold as f32),
             "no segment endpoint at the exact center"
         );
-        // Outline ring present: some endpoints on a > 2.5 mm radius.
-        assert!(segs.iter().any(|p| dist(p) > 2.5), "outline circle present");
-        // Dot present: some endpoints within 1.5 mm of center.
-        assert!(segs.iter().any(|p| dist(p) < 1.5), "center dot present");
+        // Outline ring present: some endpoints near the marker radius.
+        let outline = POINT_MARKER_SELECTED * 0.9;
+        assert!(
+            segs.iter().any(|p| dist(p) > outline as f32),
+            "outline circle present"
+        );
+        // Dot present: some endpoints well inside the outline.
+        let dot = POINT_MARKER_SELECTED * 0.5;
+        assert!(segs.iter().any(|p| dist(p) < dot as f32), "center dot present");
     }
 
     #[test]
