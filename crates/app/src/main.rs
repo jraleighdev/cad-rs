@@ -1618,25 +1618,26 @@ impl ViewApp {
             let moved = end.is_some_and(|e| {
                 ((e.0 - press.0).powi(2) + (e.1 - press.1).powi(2)).sqrt() > 0.5
             });
-            if moved && matches!(self.tool, Tool::Rectangle | Tool::Line) {
-                if let (Some(a), Some(end)) = (self.sketch_last_point.take(), end) {
-                    match self.tool {
-                        Tool::Rectangle => self.complete_rectangle(a, end),
-                        Tool::Line => {
-                            let p2 = self.add_point_snapped(end, &[a]);
-                            let _ = self.sketch.add_line(a, p2);
-                            // One-shot, like the click path: the
-                            // completed segment disarms.
-                            self.tool = Tool::None;
-                            self.sketch_last_point = None;
-                            self.re_solve();
-                        }
-                        _ => {}
+            if moved
+                && matches!(self.tool, Tool::Rectangle | Tool::Line)
+                && let (Some(a), Some(end)) = (self.sketch_last_point.take(), end)
+            {
+                match self.tool {
+                    Tool::Rectangle => self.complete_rectangle(a, end),
+                    Tool::Line => {
+                        let p2 = self.add_point_snapped(end, &[a]);
+                        let _ = self.sketch.add_line(a, p2);
+                        // One-shot, like the click path: the
+                        // completed segment disarms.
+                        self.tool = Tool::None;
+                        self.sketch_last_point = None;
+                        self.re_solve();
                     }
-                    self.drag_moved = true;
-                    self.sketch_dirty = true;
-                    return;
+                    _ => {}
                 }
+                self.drag_moved = true;
+                self.sketch_dirty = true;
+                return;
             }
             if self.sketch_last_point.is_some() {
                 // Attach-start without movement: the shape's start is
