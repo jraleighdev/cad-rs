@@ -114,9 +114,23 @@ impl Part {
 
     /// Reference-integrity check over every feature sketch; pure.
     pub fn validate(&self) -> Result<(), PartFileError> {
+        let names: std::collections::HashSet<&str> =
+            self.variables.iter().map(|v| v.name.as_str()).collect();
         for feature in &self.features {
             for sk in &feature.sketches {
                 sk.validate().map_err(PartFileError::Invalid)?;
+                for c in &sk.constraints {
+                    let bound = match c {
+                        crate::sketch::SketchConstraint::Distance { var: Some(n), .. }
+                        | crate::sketch::SketchConstraint::Diameter { var: Some(n), .. } => n,
+                        _ => continue,
+                    };
+                    if !names.contains(bound.as_str()) {
+                        return Err(PartFileError::Invalid(format!(
+                            "dimension bound to unknown variable '{bound}'"
+                        )));
+                    }
+                }
             }
         }
         Ok(())

@@ -135,6 +135,60 @@ fn horizontal_on_circle_is_rejected() {
 }
 
 #[test]
+fn dimension_bound_to_unknown_variable_rejected() {
+    // A dimension's var tag must name a row in the part's variables
+    // table — else the app's apply-on-edit silently does nothing.
+    let mut sk = valid_sketch();
+    sk.constraints.push(SketchConstraint::Distance {
+        a: 110,
+        b: 111,
+        value: 50.0,
+        var: Some("height".into()),
+        offset: 0.0,
+    });
+    let part = Part {
+        version: model::part::PART_VERSION,
+        name: "t".into(),
+        features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![sk] }],
+        variables: vec![model::Variable { name: "width".into(), value: 10.0 }],
+    };
+    let msg = part.validate().unwrap_err().to_string();
+    assert!(msg.contains("height") && msg.contains("unknown variable"), "{msg}");
+}
+
+#[test]
+fn binding_to_declared_variable_accepted() {
+    let mut sk = valid_sketch();
+    sk.constraints.push(SketchConstraint::Distance {
+        a: 110,
+        b: 111,
+        value: 50.0,
+        var: Some("width".into()),
+        offset: 0.0,
+    });
+    let part = Part {
+        version: model::part::PART_VERSION,
+        name: "t".into(),
+        features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![sk] }],
+        variables: vec![model::Variable { name: "width".into(), value: 50.0 }],
+    };
+    assert!(part.validate().is_ok());
+}
+
+#[test]
+fn standalone_variable_without_bindings_accepted() {
+    // User variables exist on their own (the "+" button) — no binding
+    // required.
+    let part = Part {
+        version: model::part::PART_VERSION,
+        name: "t".into(),
+        features: vec![model::part::PartFeature { name: "F".into(), sketches: vec![valid_sketch()] }],
+        variables: vec![model::Variable { name: "spare".into(), value: 1.0 }],
+    };
+    assert!(part.validate().is_ok());
+}
+
+#[test]
 fn newer_version_with_garbage_body_reports_version() {
     let path = temp_file("v2");
     std::fs::write(&path, r#"{"cadrs_version": 2, "body_not": ["compatible"]}"#).unwrap();
