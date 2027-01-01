@@ -82,6 +82,13 @@ struct ViewApp {
     hover: Option<Selection>,
     /// In-progress rubber-band selection box, plane coords (start, cursor).
     box_select: Option<((f64, f64), (f64, f64))>,
+    /// A tool-armed press on empty space: a drag from here draws the
+    /// shape (box-select is off while a drawing tool is armed).
+    tool_drag_start: Option<(f64, f64)>,
+    /// The press started ON an existing point (attach-start): its
+    /// no-move release must suppress the click (the start is already
+    /// placed); a mid-shape no-move release must not.
+    tool_drag_attached: bool,
     /// Point being dragged (drag-to-solve).
     dragging: Option<u32>,
     /// Whether the current pointer press has moved beyond click distance.
@@ -153,6 +160,8 @@ impl Default for ViewApp {
             selected: Vec::new(),
             hover: None,
             box_select: None,
+            tool_drag_start: None,
+            tool_drag_attached: false,
             dragging: None,
             drag_moved: false,
             was_primary_down: false,
@@ -843,6 +852,39 @@ impl ViewApp {
         self.selected.clear();
         self.hover = None;
         self.box_select = None;
+        self.tool_drag_start = None;
+        self.tool_drag_attached = false;
+    }
+
+    /// Complete a rectangle from its first corner to `end` — shared by
+    /// the click path and drag-to-draw. Shared endpoints join the edges
+    /// (no coincidences needed); H/V keep it rectangular under later
+    /// dimension edits. One-shot: the completed rectangle disarms.
+    fn complete_rectangle(&mut self, a: u32, end: (f64, f64)) {
+        let (au, av) = self.sketch.point_pos(a);
+        let c = self.sketch.add_point(end.0, av);
+        let d = self.sketch.add_point(au, end.1);
+        // Snap the far corner, but never onto this rectangle's own
+        // fresh corners.
+        let b = self.add_point_snapped(end, &[a, c, d]);
+        let ab = self.sketch.add_line(a, c);
+        let bc = self.sketch.add_line(c, b);
+        let cd = self.sketch.add_line(b, d);
+        let da = self.sketch.add_line(d, a);
+        let _ = self
+            .sketch
+            .add_constraint(model::SketchConstraint::Horizontal { line: ab });
+        let _ = self
+            .sketch
+            .add_constraint(model::SketchConstraint::Vertical { line: bc });
+        let _ = self
+            .sketch
+            .add_constraint(model::SketchConstraint::Horizontal { line: cd });
+        let _ = self
+            .sketch
+            .add_constraint(model::SketchConstraint::Vertical { line: da });
+        self.tool = Tool::None;
+        self.re_solve();
     }
 
     /// Handle a primary click in sketch mode at plane coordinates.
@@ -887,34 +929,7 @@ impl ViewApp {
                     self.sketch_last_point = Some(self.add_point_snapped(pos, &[]));
                 } else {
                     let a = self.sketch_last_point.take().unwrap();
-                    let (au, av) = self.sketch.point_pos(a);
-                    let (bu, bv) = (pos.0, pos.1);
-                    let c = self.sketch.add_point(bu, av);
-                    let d = self.sketch.add_point(au, bv);
-                    // Snap the far corner, but never onto this
-                    // rectangle's own fresh corners.
-                    let b = self.add_point_snapped((bu, bv), &[a, c, d]);
-                    // Shared endpoints join the edges (no coincidences needed);
-                    // H/V keep it rectangular under later dimension edits.
-                    let ab = self.sketch.add_line(a, c);
-                    let bc = self.sketch.add_line(c, b);
-                    let cd = self.sketch.add_line(b, d);
-                    let da = self.sketch.add_line(d, a);
-                    let _ = self
-                        .sketch
-                        .add_constraint(model::SketchConstraint::Horizontal { line: ab });
-                    let _ = self
-                        .sketch
-                        .add_constraint(model::SketchConstraint::Vertical { line: bc });
-                    let _ = self
-                        .sketch
-                        .add_constraint(model::SketchConstraint::Horizontal { line: cd });
-                    let _ = self
-                        .sketch
-                        .add_constraint(model::SketchConstraint::Vertical { line: da });
-                    // One-shot: completed rectangle disarms.
-                    self.tool = Tool::None;
-                    self.re_solve();
+                    self.complete_rectangle(a, pos);
                 }
             }
             Tool::Polygon => {
@@ -1298,6 +1313,8 @@ impl ViewApp {
         self.selected.clear();
         self.hover = None;
         self.box_select = None;
+        self.tool_drag_start = None;
+        self.tool_drag_attached = false;
         self.dragging = None;
         self.last_status = None;
         self.file_path = None;
@@ -1439,7 +1456,10 @@ impl ViewApp {
     /// Whether pointer movement drives a gesture this frame (point drag,
     /// box select, or dimension placement).
     fn pointer_move_gate_active(&self) -> bool {
-        self.dragging.is_some() || self.box_select.is_some() || self.dimension_dragging.is_some()
+        self.dragging.is_some()
+            || self.box_select.is_some()
+            || self.dimension_dragging.is_some()
+            || self.tool_drag_start.is_some()
     }
 
     /// Press (test entry): no screen context, so the label pick is off.
@@ -1458,6 +1478,30 @@ impl ViewApp {
         rect: egui::Rect,
     ) {
         const GRAB: f64 = 8.0; // mm — matches the hover radius
+        // Tool-armed press: "draw from here" — it wins over the
+        // point-grab below. On an existing point it attaches (the shape
+        // starts there — no duplicate), unless a shape is already
+        // mid-draw (its far corner/end is being placed); anywhere else
+        // (empty space or near an edge) a drag from here draws the
+        // shape. Box-select is off while a drawing tool is armed. A
+        // no-move press-release falls through to the normal click.
+        let hover = self.hover_target(pos);
+        if matches!(self.tool, Tool::Rectangle | Tool::Line) {
+            if self.sketch_last_point.is_none()
+                && let Some(Selection::Point(id)) = hover
+            {
+                // Attach-start: the shape begins at the existing point.
+                self.sketch_last_point = Some(id);
+                self.tool_drag_start = Some(pos);
+                self.tool_drag_attached = true;
+                self.drag_moved = true;
+                return;
+            }
+            self.tool_drag_start = Some(pos);
+            self.tool_drag_attached = false;
+            self.drag_moved = false;
+            return;
+        }
         self.dragging = self
             .sketch
             .points
@@ -1482,6 +1526,9 @@ impl ViewApp {
         self.drag_moved = self.dragging.is_some()
             || self.box_select.is_some()
             || self.dimension_dragging.is_some();
+        // A tool-armed press never reaches here as a grab — the draw
+        // routing above owns it. Point-drag, dimension-drag fallback and
+        // box-select are the no-tool behavior.
         if self.dragging.is_none()
             && self.dimension_dragging.is_none()
             && self.hover_target(pos).is_none()
@@ -1496,6 +1543,18 @@ impl ViewApp {
     /// Pointer motion: point-drag re-solves live; box drag extends the box;
     /// a dimension drag re-places the dimension (display-only).
     fn pointer_move(&mut self, pos: (f64, f64)) {
+        // Drag-draw: the first movement places the tool's starting
+        // point; the existing rubber-band preview takes over from it.
+        if let Some(start) = self.tool_drag_start
+            && self.sketch_last_point.is_none()
+            && ((start.0 - pos.0).powi(2) + (start.1 - pos.1).powi(2)).sqrt() > 0.5
+        {
+            let a = self.add_point_snapped(start, &[]);
+            self.sketch_last_point = Some(a);
+        }
+        if self.tool_drag_start.is_some() && self.sketch_last_point.is_some() {
+            self.drag_moved = true;
+        }
         if let Some(idx) = self.dimension_dragging {
             self.drag_moved = true;
             match self.sketch.constraints.get(idx as usize) {
@@ -1567,6 +1626,44 @@ impl ViewApp {
     fn pointer_release(&mut self, end: Option<(f64, f64)>) {
         let grabbed = self.dimension_dragging.take().is_some();
         self.dragging = None;
+        // Drag-draw completes on release; the same-frame click is
+        // suppressed (drag_moved stays up until the next press recomputes it).
+        if let Some(press) = self.tool_drag_start.take() {
+            let moved = end.is_some_and(|e| {
+                ((e.0 - press.0).powi(2) + (e.1 - press.1).powi(2)).sqrt() > 0.5
+            });
+            self.tool_drag_attached = false;
+            if moved
+                && matches!(self.tool, Tool::Rectangle | Tool::Line)
+                && let (Some(a), Some(end)) = (self.sketch_last_point.take(), end)
+            {
+                match self.tool {
+                    Tool::Rectangle => self.complete_rectangle(a, end),
+                    Tool::Line => {
+                        let p2 = self.add_point_snapped(end, &[a]);
+                        let _ = self.sketch.add_line(a, p2);
+                        // One-shot, like the click path: the
+                        // completed segment disarms.
+                        self.tool = Tool::None;
+                        self.sketch_last_point = None;
+                        self.re_solve();
+                    }
+                    _ => {}
+                }
+                self.drag_moved = true;
+                self.sketch_dirty = true;
+                return;
+            }
+            if self.tool_drag_attached {
+                // Attach-start without movement: the shape's start is
+                // placed (on the existing point); suppress the click.
+                self.tool_drag_attached = true;
+                self.drag_moved = true;
+            } else {
+                // Mid-shape or plain press-release: the click follows.
+                self.drag_moved = false;
+            }
+        }
         if let Some((start, stored_end)) = self.box_select.take() {
             // A box that never moved is just an empty click — deselect.
             if self.drag_moved {
@@ -3313,8 +3410,11 @@ impl eframe::App for ViewApp {
 
         // Drag-to-solve: press near a point grabs it; motion re-solves with
         // that param marked dragged; release ends the drag. Box release is
-        // separate — a box never sets `dragging`.
-        if self.mode == Mode::Sketch && self.tool == Tool::None {
+        // separate — a box never sets `dragging`. A drawing tool (Rectangle
+        // /Line) gets the same pipeline for drag-to-draw.
+        if self.mode == Mode::Sketch
+            && (self.tool == Tool::None || matches!(self.tool, Tool::Rectangle | Tool::Line))
+        {
             if press_started
                 && let Some(plane_pos) = cursor_plane
             {
@@ -4525,6 +4625,78 @@ mod tests {
     }
 
     #[test]
+    fn drag_draws_rectangle_e2e() {
+        // The real event pipeline: arm Rect via the toolbar, then drag
+        // (press → move → release). Pins the dispatch gate — the unit
+        // tests call pointer_press directly and can bypass it.
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Rect").click();
+        harness.run();
+        let press = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2, down: bool| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: down,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        press(&mut harness, egui::Pos2::new(200.0, 150.0), true);
+        // Pointer motion between press and release.
+        harness.event(egui::Event::PointerMoved(egui::Pos2::new(350.0, 260.0)));
+        harness.step();
+        press(&mut harness, egui::Pos2::new(400.0, 300.0), false);
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.sketch.points.len(), 4, "the drag drew the rectangle");
+        assert_eq!(app.sketch.entities.len(), 4);
+        assert_eq!(app.tool, Tool::None, "one-shot disarm");
+    }
+
+    #[test]
+    fn rectangle_two_clicks_e2e() {
+        // Click-click through the real pipeline must keep working once
+        // tool-armed presses are dispatched (the second click must not
+        // be swallowed by the release suppression).
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(800.0, 600.0))
+            .wgpu()
+            .build_eframe(|_cc| ViewApp::default());
+        harness.get_by_label("Sketch mode").click();
+        harness.run();
+        harness.get_by_label("Rect").click();
+        harness.run();
+        let click = |harness: &mut egui_kittest::Harness<'_, ViewApp>, pos: egui::Pos2| {
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            harness.step();
+            harness.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            harness.step();
+        };
+        click(&mut harness, egui::Pos2::new(300.0, 200.0));
+        click(&mut harness, egui::Pos2::new(400.0, 300.0));
+        harness.run();
+        let app = harness.state();
+        assert_eq!(app.sketch.points.len(), 4, "click-click still completes");
+        assert_eq!(app.sketch.entities.len(), 4);
+        assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
     fn rectangle_tool_e2e() {
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::Vec2::new(800.0, 600.0))
@@ -4760,6 +4932,196 @@ mod tests {
         // Orbit (3D) mode: no sketch tools.
         app.mode = Mode::Orbit;
         assert!(toolbar_tools(app.mode).is_empty());
+    }
+
+    #[test]
+    fn drag_draws_rectangle() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_move((30.0, 20.0));
+        app.pointer_move((60.0, 30.0));
+        app.pointer_release(Some((60.0, 30.0)));
+        assert_eq!(app.sketch.points.len(), 4, "drag drew the rectangle");
+        assert_eq!(app.sketch.entities.len(), 4, "4 edges");
+        let h = app.sketch.constraints.iter().filter(|c| matches!(c, model::SketchConstraint::Horizontal { .. })).count();
+        let v = app.sketch.constraints.iter().filter(|c| matches!(c, model::SketchConstraint::Vertical { .. })).count();
+        assert_eq!(h, 2);
+        assert_eq!(v, 2);
+        assert_eq!(app.tool, Tool::None, "one-shot disarm after drag");
+    }
+
+    #[test]
+    fn no_move_press_still_clicks() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        // Real event sequence for a plain click: press, release, click.
+        app.pointer_press((10.0, 10.0));
+        app.pointer_release(Some((10.0, 10.0)));
+        app.click((10.0, 10.0), false);
+        // The first corner is placed, the tool stays armed for the
+        // second corner, no lines.
+        assert_eq!(app.sketch.points.len(), 1);
+        assert_eq!(app.sketch.entities.len(), 0);
+        assert_eq!(app.tool, Tool::Rectangle);
+        // And the second click completes it as today.
+        app.click((60.0, 30.0), false);
+        assert_eq!(app.sketch.points.len(), 4);
+        assert_eq!(app.sketch.entities.len(), 4);
+        assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
+    fn drag_rectangle_snaps_far_corner() {
+        // Seed an existing point at (60,30) via a line drawn elsewhere.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let seed = app.sketch.add_point(60.0, 30.0);
+        app.tool = Tool::Rectangle;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_move((60.0, 30.0));
+        app.pointer_release(Some((60.0, 30.0)));
+        // Attachment is modeled as a new far corner coincident to the
+        // seed (same as the click path): seed + 4 corners.
+        assert_eq!(app.sketch.points.len(), 5);
+        let far = app
+            .sketch
+            .constraints
+            .iter()
+            .find_map(|c| match c {
+                model::SketchConstraint::Coincident { a, b }
+                    if *a == seed || *b == seed =>
+                {
+                    Some(if *a == seed { *b } else { *a })
+                }
+                _ => None,
+            })
+            .expect("far corner coincident to the seed");
+        let lines: Vec<(u32, u32)> = app
+            .sketch
+            .entities
+            .iter()
+            .filter_map(|e| match e {
+                model::SketchEntity::Line { p1, p2, .. } => Some((*p1, *p2)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            lines.iter().any(|(p1, p2)| (*p1 == far || *p2 == far)),
+            "an edge meets the snapped far corner"
+        );
+    }
+
+    #[test]
+    fn line_click_at_existing_corner_attaches() {
+        // Rectangle with a corner at (10,10); Line armed; press on the
+        // corner (attach-start), release without moving, then click at
+        // (60,10): the line runs FROM the corner (attach modeled as the
+        // chain starting on the existing point — no new point there).
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        app.sketch_click((10.0, 10.0));
+        app.sketch_click((60.0, 30.0));
+        let corner = app.sketch.points.iter().find(|p| {
+            let (x, y) = app.sketch.point_pos(p.id);
+            (x - 10.0).abs() < 1e-9 && (y - 10.0).abs() < 1e-9
+        }).map(|p| p.id).unwrap();
+        app.tool = Tool::Line;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_release(Some((10.0, 10.0)));
+        app.click((60.0, 10.0), false);
+        let lines: Vec<(u32, u32)> = app
+            .sketch
+            .entities
+            .iter()
+            .filter_map(|e| match e {
+                model::SketchEntity::Line { p1, p2, .. } => Some((*p1, *p2)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 5, "rectangle's 4 + the new segment");
+        assert!(
+            lines.iter().any(|(p1, p2)| (*p1 == corner) != (*p2 == corner)),
+            "the new segment runs from the rectangle's corner"
+        );
+        assert_eq!(app.sketch.points.len(), 5, "no duplicate at the corner");
+    }
+
+    #[test]
+    fn line_drag_draws_segment() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Line;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_move((60.0, 10.0));
+        app.pointer_release(Some((60.0, 10.0)));
+        assert_eq!(app.sketch.entities.len(), 1, "one segment drawn");
+        assert_eq!(app.sketch.points.len(), 2);
+        assert_eq!(app.tool, Tool::None, "Line is one-shot, like the click path");
+    }
+
+    #[test]
+    fn drag_line_onto_existing_point_shares_it() {
+        // Rectangle corner at (10,10); Line armed; drag from (80,80)
+        // releasing exactly on the corner: the end attaches to it.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        app.sketch_click((10.0, 10.0));
+        app.sketch_click((60.0, 30.0));
+        let corner = app.sketch.points.iter().find(|p| {
+            let (x, y) = app.sketch.point_pos(p.id);
+            (x - 10.0).abs() < 1e-9 && (y - 10.0).abs() < 1e-9
+        }).map(|p| p.id).unwrap();
+        app.tool = Tool::Line;
+        app.pointer_press((80.0, 80.0));
+        app.pointer_move((10.0, 10.0));
+        app.pointer_release(Some((10.0, 10.0)));
+        assert!(
+            app.sketch.constraints.iter().any(|c| matches!(c,
+                model::SketchConstraint::Coincident { a, b } if *a == corner || *b == corner)),
+            "the dragged endpoint is coincident to the rectangle's corner"
+        );
+        assert_eq!(app.sketch.entities.len(), 5, "rectangle's 4 + the segment");
+    }
+
+    #[test]
+    fn rectangle_started_on_existing_corner_shares_it() {
+        // Rectangle exists; press ON its corner with Rectangle armed
+        // (attach-start), drag to (90,50), release: the new rectangle's
+        // first edge runs from the EXISTING corner point.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        app.sketch_click((10.0, 10.0));
+        app.sketch_click((60.0, 30.0));
+        let corner = app.sketch.points.iter().find(|p| {
+            let (x, y) = app.sketch.point_pos(p.id);
+            (x - 10.0).abs() < 1e-9 && (y - 10.0).abs() < 1e-9
+        }).map(|p| p.id).unwrap();
+        app.tool = Tool::Rectangle;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_move((90.0, 50.0));
+        app.pointer_release(Some((90.0, 50.0)));
+        let lines: Vec<(u32, u32)> = app
+            .sketch
+            .entities
+            .iter()
+            .filter_map(|e| match e {
+                model::SketchEntity::Line { p1, p2, .. } => Some((*p1, *p2)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 8, "two rectangles' edges");
+        assert_eq!(
+            lines.iter().filter(|(p1, _)| *p1 == corner).count(),
+            2,
+            "the corner starts an edge in each rectangle"
+        );
+        assert_eq!(app.tool, Tool::None, "drag-completion disarms");
     }
 
     #[test]
