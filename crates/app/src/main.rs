@@ -9,6 +9,17 @@ use settings::Settings;
 use std::path::PathBuf;
 use theme::{StatusSeverity, severity_color};
 
+/// Pick radii in screen pixels: entities hug the drawn line, points
+/// keep a little generosity; the grab uses the point radius. Converted
+/// to plane units at the cursor (see `px_per_mm_at`).
+const PICK_PX_ENTITY: f64 = 6.0;
+const PICK_PX_POINT: f64 = 10.0;
+/// Headless-test stand-in for the viewport rect (matches the kittest
+/// size) so `pick_radii_mm` works without a rendered frame.
+fn pick_fallback_rect() -> egui::Rect {
+    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0))
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("cad-rs"),
@@ -1477,7 +1488,8 @@ impl ViewApp {
         screen: Option<egui::Pos2>,
         rect: egui::Rect,
     ) {
-        const GRAB: f64 = 8.0; // mm — matches the hover radius
+        // Grab radius = the point pick radius (hover what you grab).
+        let (_, grab_mm) = self.pick_radii_mm(pos);
         // Tool-armed press: "draw from here" — it wins over the
         // point-grab below. On an existing point it attaches (the shape
         // starts there — no duplicate), unless a shape is already
@@ -1508,7 +1520,7 @@ impl ViewApp {
             .iter()
             .filter(|p| {
                 let (x, y) = self.sketch.point_pos(p.id);
-                ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt() <= GRAB
+                ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt() <= grab_mm
             })
             .map(|p| p.id)
             .min_by_key(|id| {
@@ -1801,6 +1813,41 @@ impl ViewApp {
         p
     }
 
+    /// Screen pixels per plane millimeter at `pos`, measured through the
+    /// same projection the label pick uses — the pick band matches what
+    /// you see at any zoom, on the tilted plane. Min of both axes: with
+    /// plane-distance picking, min keeps hover reachable along the
+    /// foreshortened axis (the other axis may then exceed the budget).
+    fn px_per_mm_at(&self, pos: (f64, f64)) -> f64 {
+        let rect = self.viewport_rect.unwrap_or_else(pick_fallback_rect);
+        let origin = self.sketch.plane.to_world(pos.0, pos.1);
+        let step_u = self.sketch.plane.to_world(pos.0 + 1.0, pos.1);
+        let step_v = self.sketch.plane.to_world(pos.0, pos.1 + 1.0);
+        let measure = |w1: [f64; 3], w2: [f64; 3]| {
+            match (
+                self.project_to_screen(rect, w1),
+                self.project_to_screen(rect, w2),
+            ) {
+                (Some(a), Some(b)) => {
+                    let dx = (a.x - b.x) as f64;
+                    let dy = (a.y - b.y) as f64;
+                    (dx.powi(2) + dy.powi(2)).sqrt()
+                }
+                _ => 0.0,
+            }
+        };
+        let m = measure(origin, step_u).min(measure(origin, step_v));
+        if m > 0.0 { m } else { 1.0 }
+    }
+
+    /// The pick radii in plane mm: entities 6 px, points 10 px (small
+    /// targets keep generosity; the grab uses the point radius so hover
+    /// and grab agree).
+    fn pick_radii_mm(&self, pos: (f64, f64)) -> (f64, f64) {
+        let px = self.px_per_mm_at(pos);
+        (PICK_PX_ENTITY / px, PICK_PX_POINT / px)
+    }
+
     /// Select at `pos`. Plain click replaces the selection (standard CAD
     /// behavior); Ctrl+click adds to it, or removes if already selected.
     fn try_select(&mut self, pos: (f64, f64), ctrl: bool) {
@@ -1823,12 +1870,13 @@ impl ViewApp {
         self.sketch_dirty = true;
     }
 
-    /// Nearest point or entity within the pick radius (8 mm), points first.
+    /// Nearest point or entity within its pixel-band radius, points
+    /// first on ties.
     fn hover_target(&self, pos: (f64, f64)) -> Option<Selection> {
-        const HOVER: f64 = 8.0; // mm
+        let (entity_mm, point_mm) = self.pick_radii_mm(pos);
         let mut best: Option<(f64, Selection)> = None;
-        let mut consider = |d: f64, s: Selection| {
-            if d <= HOVER && best.map(|(bd, _)| d < bd).unwrap_or(true) {
+        let mut consider = |d: f64, radius: f64, s: Selection| {
+            if d <= radius && best.map(|(bd, _)| d < bd).unwrap_or(true) {
                 best = Some((d, s));
             }
         };
@@ -1836,6 +1884,7 @@ impl ViewApp {
             let (x, y) = self.sketch.point_pos(p.id);
             consider(
                 ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt(),
+                point_mm,
                 Selection::Point(p.id),
             );
         }
@@ -1844,6 +1893,7 @@ impl ViewApp {
             let (x, y) = self.sketch.point_pos(self.sketch.origin_point());
             consider(
                 ((x - pos.0).powi(2) + (y - pos.1).powi(2)).sqrt(),
+                point_mm,
                 Selection::Point(self.sketch.origin_point()),
             );
         }
@@ -1863,6 +1913,7 @@ impl ViewApp {
             };
             consider(
                 d,
+                entity_mm,
                 match *e {
                     model::SketchEntity::Line { id, .. } => Selection::Line(id),
                     model::SketchEntity::Circle { id, .. } => Selection::Circle(id),
@@ -5125,6 +5176,85 @@ mod tests {
     }
 
     #[test]
+    fn pick_radius_tracks_zoom() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _ = app.sketch.add_line(a, b);
+        // 3 mm off the line's middle: a few pixels when zoomed out,
+        // a wide gap when zoomed in. The band must follow the pixels.
+        let probe = (25.0, 3.0);
+        app.camera.radius = 1000.0;
+        assert!(app.hover_target(probe).is_some(), "far zoom: 3 mm is a few pixels");
+        app.camera.radius = 20.0;
+        assert!(app.hover_target(probe).is_none(), "close zoom: 3 mm looks far away");
+    }
+
+    #[test]
+    fn hover_grab_radii_agree() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let p = app.sketch.add_point(10.0, 10.0);
+        let (_, point_mm) = app.pick_radii_mm((10.0, 10.0));
+        let probe = (10.0, 10.0 + point_mm * 0.9);
+        assert!(
+            matches!(app.hover_target(probe), Some(Selection::Point(id)) if id == p),
+            "the point is hovered at the band's edge"
+        );
+        app.pointer_press(probe);
+        assert_eq!(app.dragging, Some(p), "hovered point is grabbed (same radius)");
+    }
+
+    #[test]
+    fn dense_edges_pick_nearest_and_off_picks_nothing() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a1 = app.sketch.add_point(0.0, 10.0);
+        let b1 = app.sketch.add_point(50.0, 10.0);
+        let line1 = app.sketch.add_line(a1, b1);
+        let a2 = app.sketch.add_point(0.0, 12.0);
+        let b2 = app.sketch.add_point(50.0, 12.0);
+        let line2 = app.sketch.add_line(a2, b2);
+        app.tool = Tool::None;
+        // The bands are tighter than the old 8 mm at the default camera.
+        let (entity_mm, _) = app.pick_radii_mm((25.0, 11.0));
+        assert!(entity_mm < 8.0, "entity band tightened (was 8 mm), got {entity_mm}");
+        // Between the two edges: nearest wins at genuinely unequal
+        // distances (the mirror probe pins the other direction — an
+        // exact tie would only prove iteration order).
+        assert_eq!(app.hover_target((25.0, 10.4)), Some(Selection::Line(line1)));
+        assert_eq!(app.hover_target((25.0, 11.6)), Some(Selection::Line(line2)));
+        // Clear of both by half again the band: nothing picks (inside
+        // the old 8 mm radius — the headline case from the screenshot).
+        assert_eq!(app.hover_target((25.0, 12.0 + entity_mm * 1.5)), None);
+    }
+
+    #[test]
+    fn point_beats_edge_outside_its_pixel_band() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let line = app.sketch.add_line(a, b);
+        // A point 1.5 entity-bands off the line — inside the OLD 8 mm
+        // radius, outside the new entity band (but inside its own,
+        // larger point band).
+        let (entity_mm, point_mm) = app.pick_radii_mm((25.0, 0.0));
+        let lone = app.sketch.add_point(25.0, entity_mm * 1.5);
+        assert!(entity_mm * 1.5 < 8.0, "the point sits inside the old radius");
+        app.tool = Tool::None;
+        // Hovering the edge's midpoint selects the EDGE, not the point.
+        assert_eq!(app.hover_target((25.0, 0.0)), Some(Selection::Line(line)));
+        // The point itself is still selectable within its own band:
+        // a quarter point-band below it (closer to the point than to
+        // the line, and the line is outside the entity band there).
+        assert!(
+            matches!(app.hover_target((25.0, entity_mm * 1.5 - point_mm * 0.25)), Some(Selection::Point(id)) if id == lone)
+        );
+    }
+
+    #[test]
     fn rectangle_tool_two_corners_makes_constrained_rect() {
         let mut app = ViewApp::default();
         app.enter_sketch();
@@ -6143,12 +6273,20 @@ mod tests {
         let line = app.sketch.add_line(a, b);
         let lone = app.sketch.add_point(10.0, 10.0);
         app.tool = Tool::None;
-        // 7mm above the line: within the hover radius (8mm), outside the old 2.5mm.
-        assert_eq!(app.hover_target((25.0, 7.0)), Some(Selection::Line(line)));
-        // Far away: nothing hovered.
-        assert_eq!(app.hover_target((25.0, 30.0)), None);
-        // Nearest wins: hovering near the lone point (off the line) gives the point.
-        assert_eq!(app.hover_target((9.0, 9.0)), Some(Selection::Point(lone)));
+        // The entity band is pixel-derived; offsets are computed through
+        // the shared helper so the test tracks the radii, not constants.
+        let (entity_mm, point_mm) = app.pick_radii_mm((25.0, 0.0));
+        // Half a band off the line: hovered.
+        assert_eq!(app.hover_target((25.0, entity_mm * 0.5)), Some(Selection::Line(line)));
+        // Two bands off: nothing hovered (7 mm at the default camera was
+        // inside the old fixed radius — the tightening is the point).
+        assert_eq!(app.hover_target((25.0, entity_mm * 2.0)), None);
+        // Nearest wins: half a band from the lone point (well off the
+        // line) gives the point.
+        assert_eq!(
+            app.hover_target((10.0, 10.0 - point_mm * 0.5)),
+            Some(Selection::Point(lone))
+        );
     }
 
     #[test]
@@ -6159,8 +6297,9 @@ mod tests {
         let b = app.sketch.add_point(50.0, 0.0);
         let line = app.sketch.add_line(a, b);
         app.tool = Tool::None;
-        // Click 5mm off the line — previously needed 2.5mm.
-        app.sketch_click((25.0, 5.0));
+        // Click half a band off the line — at hover distance.
+        let (entity_mm, _) = app.pick_radii_mm((25.0, 0.0));
+        app.sketch_click((25.0, entity_mm * 0.5));
         assert!(app.selected.contains(&Selection::Line(line)));
     }
 
