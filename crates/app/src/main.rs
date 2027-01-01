@@ -3476,7 +3476,15 @@ impl eframe::App for ViewApp {
                     }
                     Selection::Point(id) => {
                         let (x, y) = self.sketch.point_pos(id);
-                        Self::push_point_marker(&mut hover_segs, &self.sketch.plane, x, y, 5.0);
+                        // Hover ring: a touch larger than the marker so it
+                        // reads as "this one", but not a blob.
+                        Self::push_point_marker(
+                            &mut hover_segs,
+                            &self.sketch.plane,
+                            x,
+                            y,
+                            POINT_MARKER_SELECTED + 1.0,
+                        );
                     }
                 }
             }
