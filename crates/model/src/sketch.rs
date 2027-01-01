@@ -115,6 +115,16 @@ pub enum SketchError {
     UnknownConstraint,
 }
 
+impl std::fmt::Display for SketchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SketchError::UnknownPoint => write!(f, "unknown point"),
+            SketchError::UnknownEntity => write!(f, "unknown entity"),
+            SketchError::UnknownConstraint => write!(f, "unknown constraint"),
+        }
+    }
+}
+
 /// The three origin planes a sketch can live on. `u`/`v` are the sketch's
 /// in-plane coordinates; `normal` is the plane's world-space normal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

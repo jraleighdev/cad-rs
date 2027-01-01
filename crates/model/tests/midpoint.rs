@@ -152,3 +152,13 @@ fn midpoint_conflict_reports_inconsistent() {
     let (bx, by) = before;
     assert!((x - bx).abs() < 1e-9 && (y - by).abs() < 1e-9, "no deformation on failure");
 }
+
+#[test]
+fn sketch_error_display_mentions_the_problem() {
+    assert_eq!(model::SketchError::UnknownPoint.to_string(), "unknown point");
+    assert_eq!(model::SketchError::UnknownEntity.to_string(), "unknown entity");
+    assert_eq!(
+        model::SketchError::UnknownConstraint.to_string(),
+        "unknown constraint"
+    );
+}
