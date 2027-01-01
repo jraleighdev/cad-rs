@@ -4673,9 +4673,14 @@ mod tests {
         let c = app.sketch.add_point(10.0, 10.0);
         let circle = app.sketch.add_circle(c, 5.0);
         let q = app.sketch.add_point(60.0, 60.0);
+        // Arc: same arm, center from the arc entity itself.
+        let s = app.sketch.add_point(15.0, 10.0);
+        let e = app.sketch.add_point(10.0, 15.0);
+        let arc = app.sketch.add_arc(c, s, e);
         for order in [
             vec![Selection::Point(q), Selection::Circle(circle)],
             vec![Selection::Circle(circle), Selection::Point(q)],
+            vec![Selection::Point(q), Selection::Arc(arc)],
         ] {
             app.selected = order;
             let offers = app.constraints_for_selection();
@@ -4683,7 +4688,7 @@ mod tests {
                 offers.iter().any(
                     |cst| matches!(cst, model::SketchConstraint::Coincident { a, b } if *a == q && *b == c)
                 ),
-                "point + circle offers Coincident to the circle's center"
+                "point + round shape offers Coincident to its center"
             );
         }
     }
@@ -4767,6 +4772,37 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, model::SketchConstraint::Coincident { .. })),
             "panel button applied the constraint"
+        );
+    }
+
+    // Panel end-to-end for the Midpoint button: point + line selected,
+    // the panel's "midpoint" button renders (the label-arm fix) and applies.
+    #[test]
+    fn panel_midpoint_button_applies_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .build_eframe(|_cc| {
+                let mut app = ViewApp::default();
+                app.enter_sketch();
+                let a = app.sketch.add_point(0.0, 0.0);
+                let b = app.sketch.add_point(50.0, 0.0);
+                let line = app.sketch.add_line(a, b);
+                let p = app.sketch.add_point(10.0, 10.0);
+                app.selected = vec![Selection::Point(p), Selection::Line(line)];
+                app
+            });
+        harness.run();
+        harness.get_by_label("midpoint").click();
+        harness.run();
+        let app = harness.state();
+        assert!(
+            app.sketch
+                .constraints
+                .iter()
+                .any(|c| matches!(c, model::SketchConstraint::Midpoint { .. })),
+            "panel button applied the midpoint constraint"
         );
     }
 
