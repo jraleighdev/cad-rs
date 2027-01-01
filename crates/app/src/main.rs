@@ -1468,6 +1468,26 @@ impl ViewApp {
         rect: egui::Rect,
     ) {
         const GRAB: f64 = 8.0; // mm — matches the hover radius
+        // Tool-armed press: "draw from here" — it wins over the
+        // point-grab below. On an existing point it attaches (the shape
+        // starts there — no duplicate); on empty space a drag from here
+        // draws the shape (box-select is off while a drawing tool is
+        // armed). A no-move press-release falls through to the normal
+        // click.
+        if matches!(self.tool, Tool::Rectangle | Tool::Line) {
+            if let Some(Selection::Point(id)) = self.hover_target(pos) {
+                // Attach-start: the shape begins at the existing point.
+                self.sketch_last_point = Some(id);
+                self.tool_drag_start = Some(pos);
+                self.drag_moved = true;
+                return;
+            }
+            if self.hover_target(pos).is_none() {
+                self.tool_drag_start = Some(pos);
+                self.drag_moved = false;
+                return;
+            }
+        }
         self.dragging = self
             .sketch
             .points
@@ -1492,19 +1512,9 @@ impl ViewApp {
         self.drag_moved = self.dragging.is_some()
             || self.box_select.is_some()
             || self.dimension_dragging.is_some();
-        // Tool-armed empty press: a drag from here draws the shape
-        // (box-select is off while a drawing tool is armed). The first
-        // corner is placed on the first movement; a no-move press-
-        // release falls through to the normal click.
-        if matches!(self.tool, Tool::Rectangle)
-            && self.dragging.is_none()
-            && self.dimension_dragging.is_none()
-            && self.hover_target(pos).is_none()
-        {
-            self.tool_drag_start = Some(pos);
-            self.drag_moved = false;
-            return;
-        }
+        // A tool-armed press never reaches here as a grab — the draw
+        // routing above owns it. Point-drag, dimension-drag fallback and
+        // box-select are the no-tool behavior.
         if self.dragging.is_none()
             && self.dimension_dragging.is_none()
             && self.hover_target(pos).is_none()
@@ -1604,16 +1614,38 @@ impl ViewApp {
         self.dragging = None;
         // Drag-draw completes on release; the same-frame click is
         // suppressed (drag_moved stays up until the next press recomputes it).
-        if self.tool_drag_start.take().is_some() {
-            if self.drag_moved && matches!(self.tool, Tool::Rectangle) {
+        if let Some(press) = self.tool_drag_start.take() {
+            let moved = end.is_some_and(|e| {
+                ((e.0 - press.0).powi(2) + (e.1 - press.1).powi(2)).sqrt() > 0.5
+            });
+            if moved && matches!(self.tool, Tool::Rectangle | Tool::Line) {
                 if let (Some(a), Some(end)) = (self.sketch_last_point.take(), end) {
-                    self.complete_rectangle(a, end);
+                    match self.tool {
+                        Tool::Rectangle => self.complete_rectangle(a, end),
+                        Tool::Line => {
+                            let p2 = self.add_point_snapped(end, &[a]);
+                            let _ = self.sketch.add_line(a, p2);
+                            // One-shot, like the click path: the
+                            // completed segment disarms.
+                            self.tool = Tool::None;
+                            self.sketch_last_point = None;
+                            self.re_solve();
+                        }
+                        _ => {}
+                    }
+                    self.drag_moved = true;
+                    self.sketch_dirty = true;
+                    return;
                 }
-                self.drag_moved = true;
-                self.sketch_dirty = true;
-                return;
             }
-            self.drag_moved = false;
+            if self.sketch_last_point.is_some() {
+                // Attach-start without movement: the shape's start is
+                // placed (on the existing point); suppress the click.
+                self.drag_moved = true;
+            } else {
+                // Plain press-release: the click follows.
+                self.drag_moved = false;
+            }
         }
         if let Some((start, stored_end)) = self.box_select.take() {
             // A box that never moved is just an empty click — deselect.
@@ -4888,6 +4920,116 @@ mod tests {
             lines.iter().any(|(p1, p2)| (*p1 == far || *p2 == far)),
             "an edge meets the snapped far corner"
         );
+    }
+
+    #[test]
+    fn line_click_at_existing_corner_attaches() {
+        // Rectangle with a corner at (10,10); Line armed; press on the
+        // corner (attach-start), release without moving, then click at
+        // (60,10): the line runs FROM the corner (attach modeled as the
+        // chain starting on the existing point — no new point there).
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        app.sketch_click((10.0, 10.0));
+        app.sketch_click((60.0, 30.0));
+        let corner = app.sketch.points.iter().find(|p| {
+            let (x, y) = app.sketch.point_pos(p.id);
+            (x - 10.0).abs() < 1e-9 && (y - 10.0).abs() < 1e-9
+        }).map(|p| p.id).unwrap();
+        app.tool = Tool::Line;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_release(Some((10.0, 10.0)));
+        app.click((60.0, 10.0), false);
+        let lines: Vec<(u32, u32)> = app
+            .sketch
+            .entities
+            .iter()
+            .filter_map(|e| match e {
+                model::SketchEntity::Line { p1, p2, .. } => Some((*p1, *p2)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 5, "rectangle's 4 + the new segment");
+        assert!(
+            lines.iter().any(|(p1, p2)| (*p1 == corner) != (*p2 == corner)),
+            "the new segment runs from the rectangle's corner"
+        );
+        assert_eq!(app.sketch.points.len(), 5, "no duplicate at the corner");
+    }
+
+    #[test]
+    fn line_drag_draws_segment() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Line;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_move((60.0, 10.0));
+        app.pointer_release(Some((60.0, 10.0)));
+        assert_eq!(app.sketch.entities.len(), 1, "one segment drawn");
+        assert_eq!(app.sketch.points.len(), 2);
+        assert_eq!(app.tool, Tool::None, "Line is one-shot, like the click path");
+    }
+
+    #[test]
+    fn drag_line_onto_existing_point_shares_it() {
+        // Rectangle corner at (10,10); Line armed; drag from (80,80)
+        // releasing exactly on the corner: the end attaches to it.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        app.sketch_click((10.0, 10.0));
+        app.sketch_click((60.0, 30.0));
+        let corner = app.sketch.points.iter().find(|p| {
+            let (x, y) = app.sketch.point_pos(p.id);
+            (x - 10.0).abs() < 1e-9 && (y - 10.0).abs() < 1e-9
+        }).map(|p| p.id).unwrap();
+        app.tool = Tool::Line;
+        app.pointer_press((80.0, 80.0));
+        app.pointer_move((10.0, 10.0));
+        app.pointer_release(Some((10.0, 10.0)));
+        assert!(
+            app.sketch.constraints.iter().any(|c| matches!(c,
+                model::SketchConstraint::Coincident { a, b } if *a == corner || *b == corner)),
+            "the dragged endpoint is coincident to the rectangle's corner"
+        );
+        assert_eq!(app.sketch.entities.len(), 5, "rectangle's 4 + the segment");
+    }
+
+    #[test]
+    fn rectangle_started_on_existing_corner_shares_it() {
+        // Rectangle exists; press ON its corner with Rectangle armed
+        // (attach-start), drag to (90,50), release: the new rectangle's
+        // first edge runs from the EXISTING corner point.
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        app.tool = Tool::Rectangle;
+        app.sketch_click((10.0, 10.0));
+        app.sketch_click((60.0, 30.0));
+        let corner = app.sketch.points.iter().find(|p| {
+            let (x, y) = app.sketch.point_pos(p.id);
+            (x - 10.0).abs() < 1e-9 && (y - 10.0).abs() < 1e-9
+        }).map(|p| p.id).unwrap();
+        app.tool = Tool::Rectangle;
+        app.pointer_press((10.0, 10.0));
+        app.pointer_move((90.0, 50.0));
+        app.pointer_release(Some((90.0, 50.0)));
+        let lines: Vec<(u32, u32)> = app
+            .sketch
+            .entities
+            .iter()
+            .filter_map(|e| match e {
+                model::SketchEntity::Line { p1, p2, .. } => Some((*p1, *p2)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 8, "two rectangles' edges");
+        assert_eq!(
+            lines.iter().filter(|(p1, _)| *p1 == corner).count(),
+            2,
+            "the corner starts an edge in each rectangle"
+        );
+        assert_eq!(app.tool, Tool::None, "drag-completion disarms");
     }
 
     #[test]
