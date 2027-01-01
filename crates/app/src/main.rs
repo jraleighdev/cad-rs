@@ -1796,6 +1796,33 @@ impl ViewApp {
                 angle: 0.0,
             }];
         }
+        // Mixed two-selection combos (order of click must not matter).
+        if self.selected.len() == 2 {
+            let point_sel = self.selected.iter().find_map(|s| match s {
+                Selection::Point(id) => Some(*id),
+                _ => None,
+            });
+            if let (Some(p), Some(l)) = (point_sel, first_line) {
+                return vec![model::SketchConstraint::Midpoint { point: p, line: l }];
+            }
+            let round = self.selected.iter().find_map(|s| match s {
+                Selection::Circle(id) | Selection::Arc(id) => Some(*id),
+                _ => None,
+            });
+            if let (Some(p), Some(r)) = (point_sel, round) {
+                let center = self
+                    .sketch
+                    .entities
+                    .iter()
+                    .find_map(|e| match *e {
+                        model::SketchEntity::Circle { id, center, .. }
+                        | model::SketchEntity::Arc { id, center, .. } if id == r => Some(center),
+                        _ => None,
+                    })
+                    .expect("round selection resolves to its entity");
+                return vec![model::SketchConstraint::Coincident { a: p, b: center }];
+            }
+        }
         match (first_line, second_line) {
             (Some(l), None) => vec![
                 model::SketchConstraint::Horizontal { line: l },
@@ -1831,6 +1858,21 @@ impl ViewApp {
                 _ => None,
             })
             .unwrap_or((0, 0))
+    }
+
+    /// Apply a constraint from the panel; a refused one surfaces as a
+    /// Warning on the status line instead of vanishing. Returns success —
+    /// the caller re-solves only then (a failed solve's own hint must not
+    /// clobber the refusal message).
+    fn apply_constraint(&mut self, c: model::SketchConstraint) -> bool {
+        match self.sketch.add_constraint(c) {
+            Ok(_) => true,
+            Err(e) => {
+                self.status_hint =
+                    Some((StatusSeverity::Warning, format!("can't apply: {e}")));
+                false
+            }
+        }
     }
 
     /// Add a dimension to the current selection at its current size.
@@ -2566,6 +2608,22 @@ impl ViewApp {
                                     "point selected — drag to move; add a second point for coincid"
                                 }
                             },
+                            2 => match (self.selected[0], self.selected[1]) {
+                                (Selection::Point(_), Selection::Point(_)) => {
+                                    "two points — Coincident or Distance"
+                                }
+                                (Selection::Point(_), Selection::Line(_))
+                                | (Selection::Line(_), Selection::Point(_)) => {
+                                    "point + line — Midpoint"
+                                }
+                                (Selection::Point(_), Selection::Circle(_))
+                                | (Selection::Circle(_), Selection::Point(_))
+                                | (Selection::Point(_), Selection::Arc(_))
+                                | (Selection::Arc(_), Selection::Point(_)) => {
+                                    "point + circle — center coincid"
+                                }
+                                _ => "multiple selected — box or click to change",
+                            },
                             n if n >= 2 => "multiple selected — box or click to change",
                             _ => "click an entity to select",
                         };
@@ -2588,6 +2646,9 @@ impl ViewApp {
                                         model::SketchConstraint::Angle { degrees, .. } => {
                                             format!("{:.0}°", degrees)
                                         }
+                                        model::SketchConstraint::Midpoint { .. } => {
+                                            "midpoint".to_string()
+                                        }
                                         model::SketchConstraint::Coincident { .. } => {
                                             "coincid".to_string()
                                         }
@@ -2596,8 +2657,7 @@ impl ViewApp {
                                         _ => continue,
                                     };
                                     if ui.button(label).clicked() {
-                                        let _ = self.sketch.add_constraint(c);
-                                        re_solve_needed = true;
+                                        re_solve_needed = self.apply_constraint(c);
                                     }
                                 }
                             });
@@ -4572,6 +4632,142 @@ mod tests {
         harness.get_by_label("Show points").click();
         harness.run();
         assert!(harness.state().show_points, "toggled back on");
+    }
+
+    fn app_with_point_and_line_setup() -> (ViewApp, u32, u32, u32) {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let _line = app.sketch.add_line(a, b); // tests re-derive it from entities[0]
+        let p = app.sketch.add_point(10.0, 10.0);
+        (app, a, b, p)
+    }
+
+    #[test]
+    fn midpoint_offer_order_normalized() {
+        let (mut app, _a, _b, p) = app_with_point_and_line_setup();
+        let line = app.sketch.entities[0].id();
+        app.selected = vec![Selection::Point(p), Selection::Line(line)];
+        let offers = app.constraints_for_selection();
+        assert!(
+            offers.iter().any(
+                |c| matches!(c, model::SketchConstraint::Midpoint { point, line: l } if *point == p && *l == line)
+            ),
+            "point-then-line offers Midpoint"
+        );
+        app.selected = vec![Selection::Line(line), Selection::Point(p)];
+        let offers = app.constraints_for_selection();
+        assert!(
+            offers.iter().any(
+                |c| matches!(c, model::SketchConstraint::Midpoint { point, line: l } if *point == p && *l == line)
+            ),
+            "line-then-point offers Midpoint too"
+        );
+    }
+
+    #[test]
+    fn center_offer_uses_entity_center() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let c = app.sketch.add_point(10.0, 10.0);
+        let circle = app.sketch.add_circle(c, 5.0);
+        let q = app.sketch.add_point(60.0, 60.0);
+        for order in [
+            vec![Selection::Point(q), Selection::Circle(circle)],
+            vec![Selection::Circle(circle), Selection::Point(q)],
+        ] {
+            app.selected = order;
+            let offers = app.constraints_for_selection();
+            assert!(
+                offers.iter().any(
+                    |cst| matches!(cst, model::SketchConstraint::Coincident { a, b } if *a == q && *b == c)
+                ),
+                "point + circle offers Coincident to the circle's center"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_offers_unchanged() {
+        let (mut app, a, b, _p) = app_with_point_and_line_setup();
+        app.selected = vec![Selection::Point(a), Selection::Point(b)];
+        let offers = app.constraints_for_selection();
+        assert!(
+            offers
+                .iter()
+                .any(|c| matches!(c, model::SketchConstraint::Coincident { .. }))
+        );
+        assert!(
+            offers
+                .iter()
+                .any(|c| matches!(c, model::SketchConstraint::Distance { .. }))
+        );
+    }
+
+    #[test]
+    fn applying_offered_midpoint_solves_and_tracks() {
+        let (mut app, a, b, p) = app_with_point_and_line_setup();
+        let line = app.sketch.entities[0].id();
+        // Anchor the line (the midpoint-slice lesson: tracking must be
+        // tested on a determinate sketch, or the solver's least-norm
+        // step drifts free geometry). Length pinned too — a free
+        // endpoint absorbs half the correction.
+        let origin = app.sketch.origin_point();
+        app.apply_constraint(model::SketchConstraint::Coincident { a, b: origin });
+        app.apply_constraint(model::SketchConstraint::Horizontal { line });
+        app.apply_constraint(model::SketchConstraint::Distance { a, b, value: 50.0, var: None, offset: 0.0 });
+        let cst = model::SketchConstraint::Midpoint { point: p, line };
+        assert!(app.apply_constraint(cst));
+        assert!(matches!(app.sketch.solve(), model::SolveStatus::SolvedOk { .. }));
+        let (x, y) = app.sketch.point_pos(p);
+        assert!((x - 25.0).abs() < 1e-6 && y.abs() < 1e-6, "point tracked to the midpoint");
+        let _ = b;
+    }
+
+    #[test]
+    fn refusal_surfaces_as_warning() {
+        let (mut app, a, b, _p) = app_with_point_and_line_setup();
+        let line = app.sketch.entities[0].id();
+        let origin = app.sketch.origin_point();
+        let before = app.sketch.constraints.len();
+        // Midpoint with the origin as the point is refused by the model.
+        assert!(!app.apply_constraint(model::SketchConstraint::Midpoint { point: origin, line }));
+        assert_eq!(app.sketch.constraints.len(), before, "nothing added");
+        assert!(
+            matches!(app.status_hint, Some((StatusSeverity::Warning, ref m)) if m.contains("unknown point")),
+            "refusal surfaced on the status line"
+        );
+        let _ = (a, b);
+    }
+
+    // Panel end-to-end: two points selected, the panel's "coincid" button
+    // applies and solves (GPU harness, mirrors the variables-table pattern).
+    #[test]
+    fn panel_coincid_button_applies_e2e() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1024.0, 768.0))
+            .wgpu()
+            .with_accessibility_check(false)
+            .build_eframe(|_cc| {
+                let mut app = ViewApp::default();
+                app.enter_sketch();
+                let a = app.sketch.add_point(0.0, 0.0);
+                let b = app.sketch.add_point(50.0, 0.0);
+                app.selected = vec![Selection::Point(a), Selection::Point(b)];
+                app
+            });
+        harness.run();
+        harness.get_by_label("coincid").click();
+        harness.run();
+        let app = harness.state();
+        assert!(
+            app.sketch
+                .constraints
+                .iter()
+                .any(|c| matches!(c, model::SketchConstraint::Coincident { .. })),
+            "panel button applied the constraint"
+        );
     }
 
     #[test]
