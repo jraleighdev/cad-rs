@@ -1123,7 +1123,7 @@ impl ViewApp {
     /// be out of range the moment the variable is bound.
     fn add_variable(&mut self) -> String {
         let name = self.next_variable_name();
-        self.variables.push(model::Variable { name: name.clone(), value: 1.0, unitless: false });
+        self.variables.push(model::Variable { name: name.clone(), value: 1.0, unitless: false, unit: None });
         self.part_dirty = true;
         name
     }
@@ -1140,6 +1140,7 @@ impl ViewApp {
                 name: name.to_string(),
                 value,
                 unitless: false,
+                unit: None,
             });
         }
         let mut touched = 0;
@@ -1254,6 +1255,7 @@ impl ViewApp {
                 name: typed.to_string(),
                 value: current,
                 unitless: false,
+                unit: None,
             });
         }
         let _ = self.sketch.bind_dimension(idx, Some(typed.to_string()));
@@ -3453,6 +3455,7 @@ mod tests {
                     name: "width".to_string(),
                     value: 50.0,
                     unitless: false,
+                    unit: None,
                 });
                 app
             });
@@ -3571,11 +3574,13 @@ mod tests {
             name: "width".to_string(),
             value: 50.0,
             unitless: false,
+            unit: None,
         });
         app.variables.push(model::Variable {
             name: "height".to_string(),
             value: 10.0,
             unitless: false,
+            unit: None,
         });
 
         assert!(app.rename_variable("width", "plate_w").is_ok());
@@ -3606,6 +3611,7 @@ mod tests {
             name: "width".to_string(),
             value: 50.0,
             unitless: false,
+            unit: None,
         });
 
         assert_eq!(app.delete_variable("width"), 1);
@@ -3633,6 +3639,7 @@ mod tests {
             name: "width".to_string(),
             value: 40.0,
             unitless: false,
+            unit: None,
         });
         app.part_name = "bracket".to_string();
         let path = std::env::temp_dir().join(format!("cadrs-vars-{}.cadrs", std::process::id()));
@@ -3646,6 +3653,7 @@ mod tests {
                 name: "width".to_string(),
                 value: 40.0,
                 unitless: false,
+                unit: None,
             }],
             "variable table survives the file"
         );
@@ -3665,6 +3673,7 @@ mod tests {
             name: "width".to_string(),
             value: 50.0,
             unitless: false,
+            unit: None,
         });
         // Sketch-level Clear keeps the part's variable table.
         app.sketch = model::Sketch::new();
@@ -3759,6 +3768,7 @@ mod tests {
             name: "count".to_string(),
             value: 4.0,
             unitless: true,
+            unit: None,
         });
         let _ = app.sketch.bind_dimension(idx, Some("count".to_string()));
         app.apply_variable("count", 6.0);
@@ -3871,7 +3881,7 @@ mod tests {
     fn add_variable_skips_taken_names() {
         let mut app = ViewApp::default();
         app.enter_sketch();
-        app.variables.push(model::Variable { name: "var1".to_string(), value: 10.0, unitless: false });
+        app.variables.push(model::Variable { name: "var1".to_string(), value: 10.0, unitless: false, unit: None });
         assert_eq!(app.add_variable(), "var2", "var1 taken -> var2");
         // Two adds in one frame both land with distinct names.
         let n2 = app.add_variable();
@@ -3916,6 +3926,7 @@ mod tests {
             name: "width".to_string(),
             value: 40.0,
             unitless: false,
+            unit: None,
         });
         // Binding to an existing variable adopts its value.
         assert!(app.bind_by_name(idx, "width").is_ok());
@@ -3944,6 +3955,7 @@ mod tests {
             name: "width".to_string(),
             value: 30.0,
             unitless: false,
+            unit: None,
         });
         assert!(app.bind_by_name(idx, "").is_ok(), "clearing unbinds");
         assert_eq!(app.sketch.dimension_var(idx), None);
@@ -3971,6 +3983,7 @@ mod tests {
             name: "width".to_string(),
             value: 30.0,
             unitless: false,
+            unit: None,
         });
         app.part_dirty = false;
         assert!(app.bind_by_name(idx, "width").is_ok());
@@ -4007,11 +4020,13 @@ mod tests {
             name: "width".to_string(),
             value: 50.0,
             unitless: false,
+            unit: None,
         });
         app.variables.push(model::Variable {
             name: "height".to_string(),
             value: 10.0,
             unitless: false,
+            unit: None,
         });
         assert!(app.rename_variable("height", "width").is_err());
         assert!(
@@ -4084,6 +4099,7 @@ mod tests {
             name: "width".to_string(),
             value: 40.0,
             unitless: false,
+            unit: None,
         });
 
         // One user action: edit one bound dimension's number.

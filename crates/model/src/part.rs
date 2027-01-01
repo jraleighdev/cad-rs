@@ -19,6 +19,36 @@ pub struct Variable {
     /// unit; the equations slice consumes this.
     #[serde(default)]
     pub unitless: bool,
+    /// The row's own unit; `None` follows the part's default. Kept
+    /// alongside `unitless` (which keeps winning as "ul") so old files
+    /// load untouched.
+    #[serde(default)]
+    pub unit: Option<crate::units::Unit>,
+}
+
+/// The single view of a variable's unit the app (and later the
+/// equations slice) matches on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VarUnit {
+    /// Follows the part's default unit.
+    Default,
+    /// Pinned to one length unit.
+    Length(crate::units::Unit),
+    /// A unitless count.
+    Count,
+}
+
+impl Variable {
+    pub fn resolved_unit(&self) -> VarUnit {
+        if self.unitless {
+            VarUnit::Count
+        } else {
+            match self.unit {
+                Some(u) => VarUnit::Length(u),
+                None => VarUnit::Default,
+            }
+        }
+    }
 }
 
 /// A saved part: version header, name, and its features' sketches.
