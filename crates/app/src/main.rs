@@ -1100,6 +1100,17 @@ impl ViewApp {
         unreachable!()
     }
 
+    /// Flag a variable as a unitless count (or back to a length); only a
+    /// real change marks the part dirty.
+    fn set_variable_unitless(&mut self, name: &str, unitless: bool) {
+        if let Some(v) = self.variables.iter_mut().find(|v| v.name == name) {
+            if v.unitless != unitless {
+                v.unitless = unitless;
+                self.part_dirty = true;
+            }
+        }
+    }
+
     /// Set the part's default unit. Display and entry scale only — the
     /// stored mm values are never rewritten.
     fn set_unit(&mut self, unit: model::Unit) {
@@ -1211,16 +1222,23 @@ impl ViewApp {
         if self.sketch.dimension_var(idx) == Some(typed) {
             return Ok(());
         }
-        // A plain finite number: unbind and set a fixed value. Rust's f64
-        // parser also accepts "inf"/"NaN" — those take the name path
-        // instead; an infinite value must never reach the solver.
-        if let Ok(number) = typed.parse::<f64>()
-            && number.is_finite()
-        {
-            let _ = self.sketch.bind_dimension(idx, None);
-            let _ = self.sketch.set_dimension(idx, number.max(0.01));
-            self.re_solve();
-            return Ok(());
+        // A plain number in the part's unit (or an explicit suffix):
+        // unbind and set a fixed value. "ul" is a count — a dimension
+        // length can't be unitless. Junk falls through to the name path.
+        match model::parse_measure(typed, self.unit) {
+            Ok(model::Measure::Length(number)) if number.is_finite() => {
+                let _ = self.sketch.bind_dimension(idx, None);
+                let _ = self.sketch.set_dimension(idx, number.max(0.01));
+                self.re_solve();
+                return Ok(());
+            }
+            Ok(model::Measure::Unitless(_)) => {
+                let msg = "a dimension can't be unitless (counts live on variables)"
+                    .to_string();
+                self.status_hint = Some((StatusSeverity::Warning, msg.clone()));
+                return Err(msg);
+            }
+            _ => {}
         }
         // A name: create at the dimension's value, or adopt the existing
         // variable's value.
@@ -2486,6 +2504,12 @@ impl ViewApp {
                         let mut applies: Vec<(String, f64)> = Vec::new();
                         let mut deletes: Vec<String> = Vec::new();
                         let mut adds: usize = 0;
+                        // The DragValue parser is an Fn — it records the
+                        // row's unitless-ness through interior mutability,
+                        // read after the rows loop like applies/deletes.
+                        let unitless_updates = std::cell::RefCell::new(Vec::<(String, bool)>::new());
+                        let ups = &unitless_updates;
+                        let unit = self.unit;
                         ui.horizontal(|ui| {
                             ui.heading("Variables");
                             ui.label("unit");
@@ -2524,7 +2548,25 @@ impl ViewApp {
                                     let _ = self.rename_variable(&row.name, &typed);
                                 }
                                 let mut val = row.value;
-                                if ui.add(egui::DragValue::new(&mut val).speed(0.5)).changed() {
+                                let row_name = row.name.clone();
+                                let row_unitless = row.unitless;
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut val)
+                                            .speed(0.5)
+                                            .custom_formatter(move |num, _| {
+                                                cell_text(num, unit, row_unitless)
+                                            })
+                                            .custom_parser(move |text| {
+                                                let (v, flag) = parse_cell(text, unit, true)?;
+                                                ups
+                                                    .borrow_mut()
+                                                    .push((row_name.clone(), flag));
+                                                Some(v)
+                                            }),
+                                    )
+                                    .changed()
+                                {
                                     applies.push((row.name.clone(), val));
                                 }
                                 ui.label(format!("{bound} dim"));
@@ -2546,6 +2588,9 @@ impl ViewApp {
                         // frame both land, with distinct generated names.
                         for _ in 0..adds {
                             self.add_variable();
+                        }
+                        for (name, flag) in ups.borrow().iter().cloned() {
+                            self.set_variable_unitless(&name, flag);
                         }
                         ui.separator();
                         for (idx, c) in constraints.iter().enumerate() {
@@ -2576,7 +2621,13 @@ impl ViewApp {
                                             .add(
                                                 egui::DragValue::new(&mut v)
                                                     .speed(0.5)
-                                                    .range(0.01..=f64::MAX),
+                                                    .range(0.01..=f64::MAX)
+                                                    .custom_formatter(move |num, _| {
+                                                        cell_text(num, unit, false)
+                                                    })
+                                                    .custom_parser(move |text| {
+                                                        parse_cell(text, unit, false).map(|(v, _)| v)
+                                                    }),
                                             )
                                             .changed()
                                         {
@@ -2613,7 +2664,13 @@ impl ViewApp {
                                             .add(
                                                 egui::DragValue::new(&mut v)
                                                     .speed(0.5)
-                                                    .range(0.01..=f64::MAX),
+                                                    .range(0.01..=f64::MAX)
+                                                    .custom_formatter(move |num, _| {
+                                                        cell_text(num, unit, false)
+                                                    })
+                                                    .custom_parser(move |text| {
+                                                        parse_cell(text, unit, false).map(|(v, _)| v)
+                                                    }),
                                             )
                                             .changed()
                                         {
@@ -2890,6 +2947,27 @@ fn click_routes_to_sketch(mode: Mode) -> bool {
 /// A single-line text box whose in-progress text lives in egui's widget
 /// state: a buffer rebuilt from `current` every frame would eat every
 /// keystroke (egui stores the text in the caller's `&mut String`).
+/// A panel value cell's parser: text in the part's unit (or an explicit
+/// suffix) → the stored mm value and whether it is a unitless count.
+/// `allow_ul` is false on dimension cells — a length can't be a count.
+fn parse_cell(text: &str, unit: model::Unit, allow_ul: bool) -> Option<(f64, bool)> {
+    match model::parse_measure(text, unit) {
+        Ok(model::Measure::Length(mm)) => Some((mm, false)),
+        Ok(model::Measure::Unitless(count)) if allow_ul => Some((count, true)),
+        _ => None,
+    }
+}
+
+/// A panel value cell's formatter: mm stored, the part's unit shown;
+/// a unitless count displays bare (no scaling, no suffix).
+fn cell_text(value: f64, unit: model::Unit, unitless: bool) -> String {
+    if unitless {
+        format!("{value:.1}")
+    } else {
+        model::format_value(value, unit)
+    }
+}
+
 /// Returns the final text when the box commits — focus loss with a
 /// changed value.
 fn retained_text_box(
@@ -3572,6 +3650,121 @@ mod tests {
         // Blank part wipes it.
         app.new_part();
         assert!(app.variables.is_empty(), "Blank part wipes variables");
+    }
+
+    #[test]
+    fn suffix_numbers_convert_to_mm() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        assert!(app.bind_by_name(idx, "2cm").is_ok());
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 20.0, .. })), "2cm -> 20 mm");
+        assert!(app.bind_by_name(idx, "1in").is_ok());
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 25.4, .. })), "1in -> 25.4 mm");
+        assert!(app.bind_by_name(idx, "50mm").is_ok());
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 50.0, .. })), "50mm -> 50 mm");
+    }
+
+    #[test]
+    fn bare_number_means_the_part_unit() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        app.set_unit(model::Unit::In);
+        assert!(app.bind_by_name(idx, "2").is_ok());
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 50.8, .. })), "2 in -> 50.8 mm");
+    }
+
+    #[test]
+    fn unitless_on_a_dimension_is_refused() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        assert!(app.bind_by_name(idx, "4ul").is_err());
+        assert!(
+            matches!(app.status_hint, Some((StatusSeverity::Warning, ref m)) if m.contains("unitless")),
+            "refusal names the reason"
+        );
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 30.0, .. })), "value unchanged");
+        assert!(app.variables.is_empty(), "no variable created");
+    }
+
+    #[test]
+    fn suffix_number_does_not_create_variable() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        assert!(app.bind_by_name(idx, "2cm").is_ok());
+        assert!(app.variables.is_empty(), "a suffix number is a value, not a name");
+    }
+
+    #[test]
+    fn unitless_variable_pushes_count_into_dimension() {
+        let mut app = ViewApp::default();
+        app.enter_sketch();
+        let a = app.sketch.add_point(0.0, 0.0);
+        let b = app.sketch.add_point(50.0, 0.0);
+        let idx = app
+            .sketch
+            .add_constraint(model::SketchConstraint::Distance { a, b, value: 30.0, var: None, offset: 0.0 })
+            .expect("add distance");
+        app.variables.push(model::Variable {
+            name: "count".to_string(),
+            value: 4.0,
+            unitless: true,
+        });
+        let _ = app.sketch.bind_dimension(idx, Some("count".to_string()));
+        app.apply_variable("count", 6.0);
+        assert!(matches!(app.sketch.constraints.get(idx as usize),
+            Some(model::SketchConstraint::Distance { value: 6.0, .. })), "count pushed as mm");
+    }
+
+    #[test]
+    fn dimension_cell_edits_in_the_part_unit() {
+        assert_eq!(cell_text(50.0, model::Unit::Mm, false), "50.0");
+        assert_eq!(cell_text(50.8, model::Unit::In, false), "2.0");
+        // Parser: mm stored, doc unit entered.
+        assert_eq!(parse_cell("2", model::Unit::Mm, false), Some((2.0, false)));
+        assert_eq!(parse_cell("2", model::Unit::In, false), Some((50.8, false)));
+        assert_eq!(parse_cell("1in", model::Unit::Mm, false), Some((25.4, false)));
+        // A dimension cell never takes a count.
+        assert_eq!(parse_cell("4ul", model::Unit::Mm, false), None);
+        assert_eq!(parse_cell("junk", model::Unit::Mm, false), None);
+    }
+
+    #[test]
+    fn variable_cell_accepts_ul() {
+        assert_eq!(parse_cell("4 ul", model::Unit::Mm, true), Some((4.0, true)));
+        assert_eq!(parse_cell("4ul", model::Unit::In, true), Some((4.0, true)));
+        assert_eq!(parse_cell("1in", model::Unit::Mm, true), Some((25.4, false)));
+        // A unitless row displays its bare count (no unit scaling).
+        assert_eq!(cell_text(4.0, model::Unit::In, true), "4.0");
+        assert_eq!(cell_text(50.8, model::Unit::In, false), "2.0");
     }
 
     #[test]
